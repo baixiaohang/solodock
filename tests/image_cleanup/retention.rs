@@ -619,7 +619,10 @@ async fn automatic_retention_upgrade_preserves_pending_and_terminal_manual_image
             )
             .replace("image_cleanup_items", "image_cleanup_items_legacy");
         let mut tx = h.database.pool().begin().await.unwrap();
-        sqlx::raw_sql(&tables).execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(tables))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         sqlx::raw_sql("INSERT INTO image_cleanup_operations_legacy SELECT * FROM image_cleanup_operations; INSERT INTO image_cleanup_items_legacy SELECT * FROM image_cleanup_items; DROP TABLE image_cleanup_items; DROP TABLE image_cleanup_operations; ALTER TABLE image_cleanup_operations_legacy RENAME TO image_cleanup_operations; ALTER TABLE image_cleanup_items_legacy RENAME TO image_cleanup_items; DROP TABLE app_retention; DROP TABLE automatic_cleanup_authorizations; DELETE FROM _sqlx_migrations WHERE version=202609090001;").execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         h.restart_cleanup_router().await;
