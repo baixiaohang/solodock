@@ -1766,6 +1766,8 @@ pub enum DomainError {
     BindDisabled,
     #[error("bind source is outside an allowed root")]
     BindOutsideAllowedRoot,
+    #[error("bind roots and sources must be separate from the Docker data root")]
+    BindRootSensitive,
     #[error("bind source contains a symlink")]
     BindSymlink,
     #[error("bind source changed")]
@@ -1790,6 +1792,7 @@ impl DomainError {
             Self::SecretOperationRequired => "SECRET_OPERATION_REQUIRED",
             Self::FileTargetConflict => "FILE_TARGET_CONFLICT",
             Self::BindDisabled => "BIND_DISABLED",
+            Self::BindRootSensitive => "BIND_ROOT_SENSITIVE",
             Self::BindOutsideAllowedRoot => "BIND_OUTSIDE_ALLOWED_ROOT",
             Self::BindSymlink => "BIND_SYMLINK",
             Self::BindChanged => "BIND_CHANGED",

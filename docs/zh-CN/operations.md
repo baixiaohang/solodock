@@ -134,7 +134,7 @@ Owned network 的 host interface 以应用详情展示值为准：旧应用可�
 
 控制台 system health 的“主机内存可用”来自 Linux `/proc/meminfo` 的 `MemAvailable`，与应用容器自身的 memory usage 是两个不同事实。该解析器也被 image pull 前的 128 MiB 内存门禁复用；读取、字段或数值无效时返回 unknown 并使健康状态 degraded，不伪造为 0。
 
-bind allow roots 在“系统设置 → 存储访问”维护。SoloDock 只验证既有绝对目录并授权应用引用，不提供目录浏览，不执行 `mkdir/chown/chmod/rm`。升级前 TOML 值只导入一次；之后应在 Web 修改。若删除被引用的 root 返回 `BIND_ROOT_IN_USE`，先从列出的 draft/active/pending 配置移除 bind 并完成安全迁移。
+bind allow roots 在“系统设置 → 存储访问”维护。SoloDock 只验证既有绝对目录并授权应用引用，不提供目录浏览，不执行 `mkdir/chown/chmod/rm`。升级前 TOML 值只导入一次；之后应在 Web 修改。若删除 root 返回 `BIND_ROOT_IN_USE`，检查所列应用的草稿、active、pending 配置及磁盘上实际保留的历史 release。完成数据迁移并移除可编辑配置中的引用。历史引用会一直受保护，直到对应 release 通过存储清理移除。
 
 PostgreSQL 快速部署默认使用 major 18 和 `/var/lib/postgresql` owned volume；选择 17 时目标为 `/var/lib/postgresql/data`。升级 major 不会自动改现有 volume target或迁移数据，必须按 PostgreSQL 官方流程单独备份、迁移和验收。数据库默认不发布宿主端口，其他新服务通过 `<postgres-slug>:5432` 访问。
 

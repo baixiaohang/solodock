@@ -24,7 +24,7 @@ fn digest(index: usize) -> String {
     format!("sha256:{}", format!("{index:x}").repeat(64))
 }
 #[derive(Default)]
-struct Images {
+pub(super) struct Images {
     state: Mutex<ImageState>,
 }
 #[derive(Default)]
@@ -96,12 +96,17 @@ fn image(index: usize) -> CleanupImage {
 }
 async fn fixture() -> (Harness, Arc<Images>, Uuid, Uuid) {
     let mut h = Harness::new().await;
-    let (app, revision, _, _) = storage_cleanup_fixture(&h).await;
+    let (images, app, revision) = prepare_images(&mut h).await;
+    (h, images, app, revision)
+}
+
+pub(super) async fn prepare_images(h: &mut Harness) -> (Arc<Images>, Uuid, Uuid) {
+    let (app, revision, _, _) = storage_cleanup_fixture(h).await;
     let images = Arc::new(Images::default());
     images.state.lock().unwrap().images = (0..16).map(|i| (digest(i), image(i))).collect();
     h.state.image_cleanup = images.clone();
     h.app = router(h.state.clone());
-    let request = cleanup_request(&h).await;
+    let request = cleanup_request(h).await;
     let (status, result) = body(
         h.image_mutate(
             "POST",
@@ -117,7 +122,7 @@ async fn fixture() -> (Harness, Arc<Images>, Uuid, Uuid) {
         images.state.lock().unwrap().removes.is_empty(),
         "artifact cleanup must not mutate Docker"
     );
-    (h, images, app, revision)
+    (images, app, revision)
 }
 async fn preview(h: &Harness) -> Value {
     let (status, value) = body(h.image_mutate("POST", PREVIEW, None, &json!({})).await).await;

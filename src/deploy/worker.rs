@@ -198,6 +198,11 @@ impl DeploymentEngine {
                 }
             }
         };
+        if let Some(predecessor) = record.expected_actual_release_id {
+            self.store
+                .load_v2_release(record.app_id, predecessor)
+                .map_err(|_| EngineError::Stable("PREDECESSOR_RELEASE_INVALID"))?;
+        }
         let pending_before = self
             .store
             .read_release_link(record.app_id, "pending")

@@ -385,15 +385,16 @@ async fn stored_bind_probe_checks_every_row_and_retains_missing_path_conflicts()
     let other = root.path().join("other");
     let nested = other.join("nested");
     let outside = tempfile::tempdir().unwrap();
-    let docker = Arc::new(BindDocker::default());
-    let mut h = docker.harness(Arc::new(NoopPuller)).await;
-    h.store
-        .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
-
-    for reverse in [false, true] {
+    for (dangerous, reverse) in [&other, &nested]
+        .into_iter()
+        .flat_map(|path| [(path, false), (path, true)])
+    {
+        let docker = Arc::new(BindDocker::default());
+        let h = docker.harness(Arc::new(NoopPuller)).await;
+        h.store
+            .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
         fs::create_dir_all(&child).unwrap();
         fs::create_dir_all(&nested).unwrap();
-        let dangerous = if reverse { &nested } else { &other };
         let mut input = draft("former-canary");
         input["slug"] = json!(if reverse { "former-two" } else { "former-one" });
         let (first, second) = if reverse {
@@ -433,17 +434,17 @@ async fn stored_bind_probe_checks_every_row_and_retains_missing_path_conflicts()
         );
         fs::remove_file(&other).unwrap();
         fs::create_dir_all(&nested).unwrap();
-        if reverse {
+        use std::os::unix::fs::MetadataExt;
+        if dangerous == &nested && root.path().metadata().unwrap().uid() != 0 {
             fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
-            if fs::symlink_metadata(&nested)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-            {
-                assert_eq!(
-                    check(draft("test-canary"), StatusCode::UNPROCESSABLE_ENTITY).await["issues"]
-                        [0]["code"],
-                    "BIND_INVENTORY_INCOMPLETE"
-                );
-            }
+            assert_eq!(
+                fs::symlink_metadata(&nested).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                check(draft("test-canary"), StatusCode::UNPROCESSABLE_ENTITY).await["issues"][0]["code"],
+                "BIND_INVENTORY_INCOMPLETE"
+            );
             fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
         }
         h.store.replace_allowed_bind_roots(vec![parent.clone()]);
@@ -454,25 +455,6 @@ async fn stored_bind_probe_checks_every_row_and_retains_missing_path_conflicts()
         h.store
             .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
 
-        h.state.observer.supervisor = DockerSupervisor::from_snapshot(ProbeSnapshot {
-            docker_root_directory: Some(other.to_string_lossy().into_owned()),
-            ..ready_probe()
-        });
-        h.app = router(h.state.clone());
-        assert_eq!(
-            save(
-                &h,
-                app,
-                revision,
-                draft("test-canary"),
-                StatusCode::UNPROCESSABLE_ENTITY
-            )
-            .await["issues"][0]["code"],
-            "BIND_INVENTORY_INCOMPLETE"
-        );
-        h.state.observer.supervisor = DockerSupervisor::from_snapshot(ready_probe());
-        h.app = router(h.state.clone());
-
         let sibling = parent.join("sibling");
         fs::create_dir(&sibling).unwrap();
         let mut allowed = draft("test-canary");
@@ -482,14 +464,35 @@ async fn stored_bind_probe_checks_every_row_and_retains_missing_path_conflicts()
         ]);
         save(&h, app, revision, allowed, StatusCode::OK).await;
 
-        // Use independent application slugs and artifacts for each row order.
-        if !reverse {
-            h = docker.harness(Arc::new(NoopPuller)).await;
-            h.store
-                .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
-            fs::remove_dir(&sibling).unwrap();
-        }
+        fs::remove_dir(&sibling).unwrap();
     }
+}
+
+#[tokio::test]
+async fn draft_save_rejects_docker_root_overlap_for_the_only_application() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("data");
+    fs::create_dir(&source).unwrap();
+    let docker = Arc::new(BindDocker::default());
+    let mut h = docker.harness(Arc::new(NoopPuller)).await;
+    h.store
+        .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
+    let (app, revision) = create(&h, &draft("single-app")).await;
+    h.state.observer.supervisor = DockerSupervisor::from_snapshot(ProbeSnapshot {
+        docker_root_directory: Some(source.display().to_string()),
+        ..ready_probe()
+    });
+    h.app = router(h.state.clone());
+
+    let mut update = draft("single-app");
+    update["binds"] = json!([bind(&source, "/data", true)]);
+    let rejected = save(&h, app, revision, update, StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(rejected["code"], "BIND_ROOT_SENSITIVE");
+    assert_eq!(rejected["issues"][0]["path"], "binds");
+    assert_eq!(
+        h.store.read_metadata(app).unwrap().draft_revision,
+        Some(revision)
+    );
 }
 
 async fn deletion_preview(h: &Harness, app: Uuid, remove: bool, expected: StatusCode) -> Value {
@@ -641,6 +644,63 @@ async fn pending_only_container_can_be_unregistered_but_cannot_be_removed() {
     assert!(!source.exists());
 }
 
+async fn record_successful_deployment(
+    h: &Harness,
+    app: Uuid,
+    revision: Uuid,
+    release: Uuid,
+) -> Uuid {
+    let historical_deployment = Uuid::new_v4();
+    let ledger = &h.state.m4.as_ref().unwrap().ledger;
+    ledger
+        .create(
+            historical_deployment,
+            app,
+            DeploymentTrigger::Manual,
+            revision,
+            None,
+            None,
+            None,
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    ledger
+        .transition(
+            historical_deployment,
+            DeploymentPhase::Resolving,
+            DeploymentStatus::Running,
+            "started",
+            None,
+        )
+        .await
+        .unwrap();
+    let artifact = h.store.load_v2_release(app, release).unwrap();
+    ledger
+        .resolved(
+            historical_deployment,
+            release,
+            None,
+            &artifact.source_image_ref,
+            &artifact.source_descriptor_digest,
+            &artifact.manifest_digest,
+            "linux/amd64",
+        )
+        .await
+        .unwrap();
+    ledger
+        .transition(
+            historical_deployment,
+            DeploymentPhase::Terminal,
+            DeploymentStatus::Succeeded,
+            "committed",
+            None,
+        )
+        .await
+        .unwrap();
+    historical_deployment
+}
+
 #[tokio::test]
 async fn missing_historical_bind_keeps_root_references_and_rejects_rollback_before_effects() {
     let root = tempfile::tempdir().unwrap();
@@ -660,54 +720,8 @@ async fn missing_historical_bind_keeps_root_references_and_rejects_rollback_befo
     let (app, historical_revision) = create(&h, &input).await;
     let historical = Uuid::new_v4();
     h.publish_active(app, historical, &image());
-    let historical_deployment = Uuid::new_v4();
-    let ledger = &h.state.m4.as_ref().unwrap().ledger;
-    ledger
-        .create(
-            historical_deployment,
-            app,
-            DeploymentTrigger::Manual,
-            historical_revision,
-            None,
-            None,
-            None,
-            Uuid::new_v4(),
-        )
-        .await
-        .unwrap();
-    ledger
-        .transition(
-            historical_deployment,
-            DeploymentPhase::Resolving,
-            DeploymentStatus::Running,
-            "started",
-            None,
-        )
-        .await
-        .unwrap();
-    let digest = format!("sha256:{}", "a".repeat(64));
-    ledger
-        .resolved(
-            historical_deployment,
-            historical,
-            None,
-            "registry.example/app:stable",
-            &digest,
-            &digest,
-            "linux/amd64",
-        )
-        .await
-        .unwrap();
-    ledger
-        .transition(
-            historical_deployment,
-            DeploymentPhase::Terminal,
-            DeploymentStatus::Succeeded,
-            "committed",
-            None,
-        )
-        .await
-        .unwrap();
+    let historical_deployment =
+        record_successful_deployment(&h, app, historical_revision, historical).await;
 
     save(
         &h,
@@ -783,46 +797,21 @@ async fn missing_historical_bind_keeps_root_references_and_rejects_rollback_befo
     assert!(h.compose_actions.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn missing_bind_preserves_cleanup_inventory_and_redaction_while_corruption_fails_closed() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("missing");
-    fs::create_dir(&source).unwrap();
-    let docker = Arc::new(BindDocker::default());
-    let mut h = docker.harness(Arc::new(NoopPuller)).await;
-    h.state.image_cleanup = Arc::new(app_unregistration::EmptyImages::default());
-    h.app = router(h.state.clone());
-    h.store
-        .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
-    let mut input = draft("missing-bind-app-canary");
-    input["binds"] = json!([bind(&source, "/data", true)]);
-    input["auto_deploy_enabled"] = json!(true);
-    input["auto_deploy_acknowledged"] = json!(true);
-    let (app, _) = create(&h, &input).await;
-    let active = Uuid::new_v4();
-    h.publish_active(app, active, &image());
-
-    let webhook_bytes = [65; 32];
-    let webhook_secret = URL_SAFE_NO_PAD.encode(webhook_bytes);
-    json_response(
-        h.mutate(
-            "PUT",
-            &format!("/api/v1/apps/{app}/webhook"),
-            Some("missing-bind-webhook-config"),
-            &json!({"expected_metadata_revision": null, "secret": webhook_secret}),
-        )
-        .await,
-        StatusCode::OK,
-    )
-    .await;
-    let webhook = |counter| {
-        let nonce = URL_SAFE_NO_PAD.encode([counter; 16]);
-        let time = time::OffsetDateTime::now_utc().unix_timestamp();
-        let body = br#"{"event":"registry.push"}"#;
-        let message = solodock::webhook::protocol::signing_input(app, body, time, &nonce);
-        let mut mac = Hmac::<Sha256>::new_from_slice(&webhook_bytes).unwrap();
-        mac.update(message.as_bytes());
-        h.app.clone().oneshot(
+async fn send_registry_webhook(
+    h: &Harness,
+    app: Uuid,
+    webhook_bytes: &[u8; 32],
+    counter: u8,
+) -> StatusCode {
+    let nonce = URL_SAFE_NO_PAD.encode([counter; 16]);
+    let time = time::OffsetDateTime::now_utc().unix_timestamp();
+    let body = br#"{"event":"registry.push"}"#;
+    let message = solodock::webhook::protocol::signing_input(app, body, time, &nonce);
+    let mut mac = Hmac::<Sha256>::new_from_slice(webhook_bytes).unwrap();
+    mac.update(message.as_bytes());
+    h.app
+        .clone()
+        .oneshot(
             Request::builder()
                 .method("POST")
                 .uri(format!("/hooks/v1/apps/{app}/registry"))
@@ -837,13 +826,63 @@ async fn missing_bind_preserves_cleanup_inventory_and_redaction_while_corruption
                 .body(Body::from(body.as_slice()))
                 .unwrap(),
         )
-    };
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn missing_bind_preserves_cleanup_inventory_and_redaction_while_corruption_fails_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("missing");
+    fs::create_dir(&source).unwrap();
+    let docker = Arc::new(BindDocker::default());
+    let mut h = docker.harness(Arc::new(NoopPuller)).await;
+    image_cleanup::prepare_images(&mut h).await;
+    let image_preview_route = "/api/v1/system/image-cleanup/preview";
+    let before = json_response(
+        h.mutate("POST", image_preview_route, None, &json!({}))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let protected_image = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(before["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(before["candidates"][0]["image_id"], protected_image);
+    h.store
+        .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
+    let mut input = draft("missing-bind-app-canary");
+    input["slug"] = json!("with-bind");
+    input["binds"] = json!([bind(&source, "/data", true)]);
+    input["auto_deploy_enabled"] = json!(true);
+    input["auto_deploy_acknowledged"] = json!(true);
+    let (app, _) = create(&h, &input).await;
+    let active = Uuid::new_v4();
+    h.publish_active(
+        app,
+        active,
+        &format!("registry.example/app@{protected_image}"),
+    );
+
+    let webhook_bytes = [65; 32];
+    let webhook_secret = URL_SAFE_NO_PAD.encode(webhook_bytes);
+    json_response(
+        h.mutate(
+            "PUT",
+            &format!("/api/v1/apps/{app}/webhook"),
+            Some("missing-bind-webhook-config"),
+            &json!({"expected_metadata_revision": null, "secret": webhook_secret}),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
     let mut independent = draft("independent-canary");
     independent["slug"] = json!("independent");
     let (other, revision) = create(&h, &independent).await;
     h.publish_active(other, Uuid::new_v4(), &image());
     fs::remove_dir(&source).unwrap();
-    assert_clean_scan(&h, 2);
+    assert_clean_scan(&h, 3);
     let verify_redaction = || {
         for canary in [
             b"missing-bind-app-canary".as_slice(),
@@ -899,10 +938,13 @@ async fn missing_bind_preserves_cleanup_inventory_and_redaction_while_corruption
             .await;
             if corrupt {
                 assert_eq!(result["code"], "CLEANUP_INVENTORY_INCOMPLETE");
+            } else if kind == "image" {
+                assert_eq!(result["protected_count"], 1);
+                assert_eq!(result["candidates"], json!([]));
             }
         }
         assert_eq!(
-            webhook(if corrupt { 2 } else { 1 }).await.unwrap().status(),
+            send_registry_webhook(&h, app, &webhook_bytes, if corrupt { 2 } else { 1 }).await,
             StatusCode::ACCEPTED
         );
     }
@@ -915,46 +957,14 @@ async fn manual_and_poll_deployments_with_missing_active_binds_do_not_report_no_
         ScheduleCommand, ScheduleFacts, ScheduleResult, ScheduledResolvedTarget,
     };
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = listener.local_addr().unwrap();
-    let media = "application/vnd.oci.image.manifest.v1+json";
-    let config_digest = format!("sha256:{}", "a".repeat(64));
-    let manifest = json!({
-        "schemaVersion": 2, "mediaType": media, "layers": [],
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest}
-    })
-    .to_string();
-    let digest = format!("sha256:{:x}", Sha256::digest(&manifest));
-    let server = tokio::spawn(
-        axum::serve(
-            listener,
-            axum::Router::new().route(
-                "/v2/app/manifests/stable",
-                axum::routing::get(
-                    move || async move { ([(header::CONTENT_TYPE, media)], manifest) },
-                ),
-            ),
-        )
-        .into_future(),
-    );
-
+    let registry = LoopbackRegistry::start().await;
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("missing");
     fs::create_dir(&source).unwrap();
     let docker = Arc::new(BindDocker::default());
     let pulls = Arc::new(CountPulls::default());
     let mut h = docker.harness(pulls.clone()).await;
-    let old = h.state.m4.as_ref().unwrap();
-    let mut engine = old.engine.clone();
-    engine.resolver = RegistryResolver::for_test_http().unwrap();
-    h.state.m4 = Some(Arc::new(M4Services {
-        credentials: old.credentials.clone(),
-        ledger: old.ledger.clone(),
-        scheduler: DeploymentScheduler::new(engine.clone()),
-        engine,
-        poller: old.poller.clone(),
-    }));
-    h.app = router(h.state.clone());
+    use_http_registry(&mut h);
     h.store
         .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
     let mut input = draft("missing-active-canary");
@@ -962,22 +972,12 @@ async fn manual_and_poll_deployments_with_missing_active_binds_do_not_report_no_
     input["health"] = json!({"policy": "healthy"});
     input["auto_deploy_enabled"] = json!(true);
     input["auto_deploy_acknowledged"] = json!(true);
-    input["discovery_image_ref"] = json!(format!("{registry}/app:stable"));
+    input["discovery_image_ref"] = json!(registry.target.source_image_ref);
     let (app, revision) = create(&h, &input).await;
     let active = Uuid::new_v4();
     let metadata = h.store.read_metadata(app).unwrap();
-    let target = solodock::registry::ResolvedImage {
-        source_image_ref: format!("{registry}/app:stable"),
-        logical_registry: registry.to_string(),
-        repository: "app".into(),
-        source_tag: "stable".into(),
-        source_descriptor_digest: digest.clone(),
-        index_digest: None,
-        manifest_digest: digest.clone(),
-        runnable_image_ref: format!("{registry}/app@{digest}"),
-        platform: solodock::registry::Platform::canonical("linux", "amd64", None).unwrap(),
-        local_image_id: config_digest,
-    };
+    let target = registry.target.clone();
+    let digest = target.manifest_digest.clone();
     h.store
         .publish_v2_release(
             &metadata,
@@ -1060,5 +1060,379 @@ async fn manual_and_poll_deployments_with_missing_active_binds_do_not_report_no_
     assert_eq!(h.store.read_release_link(app, "pending").unwrap(), None);
     assert_eq!(pulls.0.load(Ordering::SeqCst), 0);
     assert!(h.compose_actions.lock().unwrap().is_empty());
-    server.abort();
+}
+
+#[cfg(feature = "docker-e2e")]
+struct LoopbackRegistry {
+    target: solodock::registry::ResolvedImage,
+    requests: Arc<Mutex<Vec<StatusCode>>>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+#[cfg(feature = "docker-e2e")]
+impl Drop for LoopbackRegistry {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[cfg(feature = "docker-e2e")]
+impl LoopbackRegistry {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let media = "application/vnd.oci.image.manifest.v1+json";
+        let config_digest = format!("sha256:{}", "a".repeat(64));
+        let manifest = json!({
+            "schemaVersion": 2, "mediaType": media, "layers": [],
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest}
+        }).to_string();
+        let digest = format!("sha256:{:x}", Sha256::digest(&manifest));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/v2/app/manifests/stable",
+                    axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+                        let status = if headers
+                            .get(header::IF_NONE_MATCH)
+                            .is_some_and(|value| value == "\"bind-fixture\"")
+                        {
+                            StatusCode::NOT_MODIFIED
+                        } else {
+                            StatusCode::OK
+                        };
+                        captured.lock().unwrap().push(status);
+                        (
+                            status,
+                            [
+                                (header::CONTENT_TYPE, media),
+                                (header::ETAG, "\"bind-fixture\""),
+                            ],
+                            manifest,
+                        )
+                    }),
+                ),
+            )
+            .into_future(),
+        );
+        Self {
+            target: solodock::registry::ResolvedImage {
+                source_image_ref: format!("{addr}/app:stable"),
+                logical_registry: addr.to_string(),
+                repository: "app".into(),
+                source_tag: "stable".into(),
+                source_descriptor_digest: digest.clone(),
+                index_digest: None,
+                manifest_digest: digest.clone(),
+                runnable_image_ref: format!("{addr}/app@{digest}"),
+                platform: solodock::registry::Platform::canonical("linux", "amd64", None).unwrap(),
+                local_image_id: config_digest,
+            },
+            requests,
+            server,
+        }
+    }
+}
+
+#[cfg(feature = "docker-e2e")]
+fn use_http_registry(h: &mut Harness) {
+    let old = h.state.m4.as_ref().unwrap();
+    let mut engine = old.engine.clone();
+    engine.resolver = RegistryResolver::for_test_http().unwrap();
+    h.state.m4 = Some(Arc::new(M4Services {
+        credentials: old.credentials.clone(),
+        ledger: old.ledger.clone(),
+        scheduler: DeploymentScheduler::new(engine.clone()),
+        engine,
+        poller: old.poller.clone(),
+    }));
+    h.app = router(h.state.clone());
+}
+
+#[cfg(feature = "docker-e2e")]
+#[tokio::test]
+async fn missing_predecessor_blocks_deploy_and_rollback_before_pending_or_effects() {
+    let registry = LoopbackRegistry::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("data");
+    fs::create_dir(&source).unwrap();
+    let docker = Arc::new(BindDocker::default());
+    let pulls = Arc::new(CountPulls::default());
+    let mut h = docker.harness(pulls.clone()).await;
+    use_http_registry(&mut h);
+    h.store
+        .replace_allowed_bind_roots(vec![root.path().to_path_buf()]);
+
+    let mut corrected = draft("corrected-canary");
+    corrected["discovery_image_ref"] = json!(registry.target.source_image_ref);
+    corrected["health"] = json!({"policy": "healthy"});
+    let (app, revision) = create(&h, &corrected).await;
+    let historical = Uuid::new_v4();
+    h.publish_active(app, historical, &image());
+    let historical_deployment = record_successful_deployment(&h, app, revision, historical).await;
+    let mut old = corrected.clone();
+    old["binds"] = json!([bind(&source, "/data", true)]);
+    let old_revision =
+        id(&save(&h, app, revision, old, StatusCode::OK).await["app"]["config_revision"]);
+    let active = Uuid::new_v4();
+    h.publish_active(app, active, &image());
+    let exited = record(&h, app, active, 'a', ContainerStatus::Exited);
+    *docker.current.lock().unwrap() = vec![exited.clone()];
+    let detail = format!("/api/v1/deployments/{historical_deployment}");
+    let before = json_response(
+        h.mutate("GET", &detail, None, &Value::Null).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(before["available_actions"], json!(["rollback"]));
+
+    fs::remove_dir(&source).unwrap();
+    let mut revision = id(
+        &save(&h, app, old_revision, corrected.clone(), StatusCode::OK).await["app"]["config_revision"],
+    );
+    h.compose_actions.lock().unwrap().clear();
+    let after = json_response(
+        h.mutate("GET", &detail, None, &Value::Null).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(after["available_actions"], json!([]));
+    assert_eq!(after["safe_release_id"], json!(historical));
+    assert_eq!(after["warnings"], json!(["PREDECESSOR_RELEASE_INVALID"]));
+
+    let deploy = format!("/api/v1/apps/{app}/deployments");
+    let rollback = format!("{detail}/rollback");
+    for route in [&deploy, &rollback] {
+        let mut payload = json!({
+            "expected_active_release_id": active,
+            "expected_pending_release_id": null,
+            "expected_actual_release_id": active,
+            "expected_actual_container_id": exited.id,
+            "acknowledge_non_rollbackable_data": true
+        });
+        if route == &deploy {
+            payload["expected_draft_revision"] = json!(revision);
+        }
+        let scheduled = json_response(
+            h.mutate("POST", route, Some(&Uuid::new_v4().to_string()), &payload)
+                .await,
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let attempt = id(&scheduled["deployment_id"]);
+        let terminal = wait_for_deployment(&h, attempt).await;
+        assert_eq!(terminal.status, DeploymentStatus::Failed);
+        assert_eq!(
+            terminal.error_code.as_deref(),
+            Some("PREDECESSOR_RELEASE_INVALID")
+        );
+        let effect = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT effect_phase FROM deployments WHERE id=?",
+        )
+        .bind(attempt.to_string())
+        .fetch_one(h.database.pool())
+        .await
+        .unwrap();
+        assert_eq!(effect, None);
+        assert_eq!(h.store.read_release_link(app, "pending").unwrap(), None);
+        assert_eq!(pulls.0.load(Ordering::SeqCst), 0);
+        assert!(h.compose_actions.lock().unwrap().is_empty());
+        revision = id(
+            &save(&h, app, revision, corrected.clone(), StatusCode::OK).await["app"]["config_revision"],
+        );
+    }
+
+    // The stale active link alone must not require the old bind directory.
+    docker.current.lock().unwrap().clear();
+    *docker.candidate.lock().unwrap() =
+        Some(record(&h, app, historical, 'b', ContainerStatus::Running));
+    let scheduled = json_response(
+        h.mutate(
+            "POST",
+            &rollback,
+            Some("rollback-without-predecessor"),
+            &json!({
+                "expected_active_release_id": active,
+                "expected_pending_release_id": null,
+                "expected_actual_release_id": null,
+                "expected_actual_container_id": null,
+                "acknowledge_non_rollbackable_data": true
+            }),
+        )
+        .await,
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let terminal = wait_for_deployment(&h, id(&scheduled["deployment_id"])).await;
+    assert_eq!(terminal.status, DeploymentStatus::Succeeded, "{terminal:?}");
+    assert_eq!(
+        h.store.read_release_link(app, "active").unwrap(),
+        Some(historical)
+    );
+    assert_eq!(pulls.0.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "docker-e2e")]
+async fn poll_with_missing_bind(
+    registry: &LoopbackRegistry,
+    missing_pending: bool,
+    not_modified: bool,
+) -> (Harness, Uuid, Option<Uuid>) {
+    let docker = Arc::new(BindDocker::default());
+    let mut h = docker.harness(Arc::new(NoopPuller)).await;
+    use_http_registry(&mut h);
+    let root = h._root.path().join("bind-root");
+    let source = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    h.store.replace_allowed_bind_roots(vec![root]);
+
+    let mut input = draft("poll-bind-canary");
+    input["discovery_image_ref"] = json!(registry.target.source_image_ref);
+    input["auto_deploy_enabled"] = json!(true);
+    input["auto_deploy_acknowledged"] = json!(true);
+    let binds = json!([bind(&source, "/data", true)]);
+    if !missing_pending {
+        input["binds"] = binds.clone();
+    }
+    let (app, revision) = create(&h, &input).await;
+    h.publish_active(app, Uuid::new_v4(), &image());
+    let pending = if missing_pending {
+        input["binds"] = binds;
+        save(&h, app, revision, input, StatusCode::OK).await;
+        let pending = Uuid::new_v4();
+        h.publish_pending(app, pending, &registry.target.runnable_image_ref, None);
+        Some(pending)
+    } else {
+        None
+    };
+    fs::remove_dir(&source).unwrap();
+
+    let m4 = h.state.m4.as_ref().unwrap();
+    let metadata = h.store.read_metadata(app).unwrap();
+    let generation =
+        solodock::registry::poller::poll_generation(&h.store, &m4.credentials, &metadata).unwrap();
+    let due = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+    m4.poller
+        .store
+        .publish(
+            app,
+            solodock::registry::PollObservation {
+                generation: &generation,
+                enabled: true,
+                next_check_not_before: Some(due),
+                checked_at: None,
+                success: false,
+                replace_observed_fields: true,
+                source_descriptor_digest: None,
+                etag: not_modified.then_some("\"bind-fixture\""),
+                manifest_digest: None,
+                platform: None,
+                outcome: solodock::registry::PollOutcome::Scheduled,
+                error_class: None,
+                error_code: None,
+                transient_failures: 0,
+            },
+        )
+        .await
+        .unwrap();
+    (h, app, pending)
+}
+
+#[cfg(feature = "docker-e2e")]
+async fn assert_poll_blocked(h: &Harness, app: Uuid, pending: Option<Uuid>, code: &str) {
+    let m4 = h.state.m4.as_ref().unwrap();
+    let poll = m4.poller.store.get(app).await.unwrap().unwrap();
+    assert_eq!(
+        poll.last_outcome,
+        solodock::registry::PollOutcome::BlockedAttention
+    );
+    assert_eq!(poll.last_error_code.as_deref(), Some(code));
+    assert_eq!(poll.last_error_class.as_deref(), Some("attention"));
+    assert_eq!(poll.consecutive_transient_failures, 0);
+    assert!(
+        poll.next_check_not_before.unwrap()
+            > time::OffsetDateTime::now_utc() + time::Duration::minutes(1)
+    );
+    assert!(poll.last_checked_at.is_some());
+    assert!(m4.ledger.list(app, 1).await.unwrap().is_empty());
+    assert_eq!(h.store.read_release_link(app, "pending").unwrap(), pending);
+}
+
+#[cfg(feature = "docker-e2e")]
+#[tokio::test]
+async fn poll_round_persists_attention_for_invalid_active_or_pending_release() {
+    for (expected_status, missing_pending, code) in [
+        (StatusCode::OK, false, "ACTIVE_RELEASE_INVALID"),
+        (StatusCode::NOT_MODIFIED, false, "ACTIVE_RELEASE_INVALID"),
+        (StatusCode::OK, true, "PENDING_RELEASE_INVALID"),
+    ] {
+        let registry = LoopbackRegistry::start().await;
+        let (h, app, pending) = poll_with_missing_bind(
+            &registry,
+            missing_pending,
+            expected_status == StatusCode::NOT_MODIFIED,
+        )
+        .await;
+        let m4 = h.state.m4.as_ref().unwrap();
+        assert!(
+            m4.poller
+                .run_once_for_test(&h.state, h.state.m3.as_ref().unwrap(), m4, app)
+                .await
+        );
+        assert_eq!(*registry.requests.lock().unwrap(), [expected_status]);
+        assert_poll_blocked(&h, app, pending, code).await;
+    }
+}
+
+#[cfg(feature = "docker-e2e")]
+#[tokio::test]
+async fn coordinator_acknowledges_webhook_after_persisting_invalid_release_attention() {
+    let registry = LoopbackRegistry::start().await;
+    let (h, app, _) = poll_with_missing_bind(&registry, false, true).await;
+    let webhook_bytes = [65; 32];
+    json_response(
+        h.mutate(
+            "PUT",
+            &format!("/api/v1/apps/{app}/webhook"),
+            Some("poll-bind-webhook"),
+            &json!({
+                "expected_metadata_revision": null, "secret": URL_SAFE_NO_PAD.encode(webhook_bytes)
+            }),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let m4 = h.state.m4.as_ref().unwrap();
+    let task = m4.poller.start(
+        h.state.clone(),
+        h.state.m3.as_ref().unwrap().clone(),
+        m4.clone(),
+    );
+    assert_eq!(
+        send_registry_webhook(&h, app, &webhook_bytes, 1).await,
+        StatusCode::ACCEPTED
+    );
+    let acknowledged = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let observed = m4.poller.store.get(app).await.unwrap().unwrap();
+            if observed.webhook_processed_sequence == 1 {
+                assert_eq!(observed.webhook_sequence, 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    h.state.shutdown.cancel();
+    task.await.unwrap();
+    acknowledged.unwrap();
+    assert_eq!(
+        *registry.requests.lock().unwrap(),
+        [StatusCode::NOT_MODIFIED]
+    );
+    assert_poll_blocked(&h, app, None, "ACTIVE_RELEASE_INVALID").await;
 }

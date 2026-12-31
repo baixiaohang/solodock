@@ -154,6 +154,7 @@ impl ApiError {
             DomainError::SecretOperationRequired => "SECRET_OPERATION_REQUIRED",
             DomainError::FileTargetConflict => "FILE_TARGET_CONFLICT",
             DomainError::BindDisabled => "BIND_DISABLED",
+            DomainError::BindRootSensitive => "BIND_ROOT_SENSITIVE",
             DomainError::BindOutsideAllowedRoot => "BIND_OUTSIDE_ALLOWED_ROOT",
             DomainError::BindSymlink => "BIND_SYMLINK",
             DomainError::BindChanged => "BIND_CHANGED",

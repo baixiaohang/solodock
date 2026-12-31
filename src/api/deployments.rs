@@ -655,13 +655,22 @@ pub async fn detail(
             .and_then(|m3| m3.store.load_v2_release(deployment.app_id, release_id).ok())
     });
     let safe_release_id = safe_release.as_ref().map(|release| release.id);
+    let predecessor_valid = actual.as_ref().is_none_or(|(release_id, _)| {
+        m3.store
+            .load_v2_release(deployment.app_id, *release_id)
+            .is_ok()
+    });
     let rollback_available = deployment.status.is_terminal()
         && !nonterminal
         && pending.is_none()
+        && predecessor_valid
         && actual.as_ref().map(|value| value.0) == active
         && safe_release_id.is_some()
         && safe_release_id != active;
     let mut warnings = Vec::new();
+    if !predecessor_valid {
+        warnings.push("PREDECESSOR_RELEASE_INVALID");
+    }
     if let Some(release_id) = candidate_release_id
         && safe_release.is_none()
     {

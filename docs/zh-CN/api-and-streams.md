@@ -88,7 +88,7 @@ Package helper 通过无副作用的 `solodock inspect-packaged-config /etc/solo
 
 删除不能只依赖 UI 当前显示。preview 在协调锁内从 fresh filesystem、verified active/pending config、webhook artifact 和 Docker observation生成 canonical facts，并签发短期 confirmation token。
 
-DELETE 提交 token、slug 和是否移除 container；系统在 token consume 前及 filesystem tombstone前重算完整 facts hash。Network facts 包含 mode 所决定的 owned/external kind、aliases、active/pending/draft scope 和存在性，因此 attachment mode 或 alias 变化会使 token 失效。Bind facts 包含安全逐级探测得到的存在状态，对确认缺失的目录返回 `exists: false`。Bind 存在状态、容器身份或已验证的 Compose 发生变化都会使预览失效。事实变化返回 stale/conflict，不执行删除。默认只 unregister，显式 remove 只作用于 token 绑定的 active release 精确容器，并保留所有 volume、bind 内容和 network。只有 pending release 的容器可在注销时保留，不能通过该端点移除。执行 stop 和 remove 前会重新验证规范 Compose。
+DELETE 提交 token、slug 和是否移除 container；系统在 token consume 前及 filesystem tombstone前重算完整 facts hash。Network facts 包含 mode 所决定的 owned/external kind、aliases、active/pending/draft scope 和存在性，因此 attachment mode 或 alias 变化会使 token 失效。Bind facts 包含安全逐级探测得到的存在状态，对确认缺失的目录返回 `exists: false`。执行前发现 bind 存在状态、容器身份或已验证的 Compose 发生变化时，预览失效并拒绝删除。如果容器移除后事实发生变化，最终复验仍可阻止文件系统 tombstone。默认只 unregister，显式 remove 只作用于 token 绑定的 active release 精确容器，并保留所有 volume、bind 内容和 network。只有 pending release 的容器可在注销时保留，不能通过该端点移除。执行 stop 和 remove 前会重新验证规范 Compose。
 
 成功 tombstone 必须先从 catalog 发布移除，再精确 finalize；projection 或 fsync 不确定时保留 tombstone并由 reconciler/startup继续收敛。删除 app 会永久删除其受管 config/secret 与 webhook secret，因此 locked preview 必须明确提示。
 

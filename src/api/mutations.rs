@@ -1375,9 +1375,15 @@ async fn validate_bind_plan_against_stored_apps(
 ) -> Result<(), DraftValidationError> {
     let allowed_roots = services.store.allowed_bind_roots();
     let identities = validate_binds(&target.binds, &allowed_roots).map_err(bind_draft_error)?;
-    let target_sources = bind_safety_sources(target, identities.into_iter().map(|id| id.path));
     let docker = state.observer.supervisor.current().await;
     let docker_root = docker.docker_root_directory.as_deref();
+    validate_docker_root_overlap(
+        &allowed_roots,
+        identities.iter().map(|identity| identity.path.as_path()),
+        docker_root,
+    )
+    .map_err(bind_draft_error)?;
+    let target_sources = bind_safety_sources(target, identities.into_iter().map(|id| id.path));
     let fail = |reason, offending_app_id, issues: &[crate::app_store::recovery::RecoveryIssue]| {
         warn_bind_inventory(target_app_id, reason, offending_app_id, issues);
         bind_inventory_draft_error()
@@ -1505,7 +1511,8 @@ pub(crate) fn validate_runtime_paths_for_docker_root(
         &allowed_bind_roots,
         identities.iter().map(|identity| identity.path.as_path()),
         docker_root,
-    )?;
+    )
+    .map_err(|error| error.public_code())?;
     Ok(identities)
 }
 
@@ -1521,7 +1528,8 @@ fn probe_runtime_paths(
         &allowed_bind_roots,
         probes.iter().map(BindSourceProbe::path),
         docker_root,
-    )?;
+    )
+    .map_err(|error| error.public_code())?;
     let sources = bind_safety_sources(
         metadata,
         probes.iter().map(|probe| probe.path().to_path_buf()),
@@ -1534,14 +1542,14 @@ fn validate_docker_root_overlap<'a>(
     allowed_roots: &[PathBuf],
     mut sources: impl Iterator<Item = &'a FsPath>,
     docker_root: Option<&str>,
-) -> Result<(), &'static str> {
+) -> Result<(), crate::domain::DomainError> {
     if let Some(root) = docker_root.map(FsPath::new)
         && (allowed_roots
             .iter()
             .any(|allowed| paths_overlap(allowed, root))
             || sources.any(|source| paths_overlap(source, root)))
     {
-        return Err("BIND_ROOT_SENSITIVE");
+        return Err(crate::domain::DomainError::BindRootSensitive);
     }
     Ok(())
 }
