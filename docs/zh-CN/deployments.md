@@ -74,7 +74,9 @@ candidate 达到 health policy 后才把 `active` 原子切向该 release，并�
 
 确定性 candidate identity/apply/health 失败且现场被证明属于该 candidate 时，系统进入同一补偿路径：有旧 active 时先用 candidate release 的宽限停止失败 candidate，再自动恢复并重新验证旧 release；没有旧 active 时先按 candidate 宽限显式 stop，再执行精确 `rm --force` 并复核 container 已不存在。rollback 重新执行旧 release 所需的 digest pull、resource/bind/data-root/candidate preflight、fixed Compose action、post-observation 和健康门禁，而不是直接信任历史 YAML 或旧 container。
 
-每次替换、补偿恢复与手工 rollback 都具有 stop-to-start bind guard。SoloDock 会先确认 exact predecessor 或 candidate writer 已退出，再 fresh 解析不可变 target release 的 bind source，检查 allowlist、symlink、device/inode 事实并盘点其他 live application，之后才执行下一次 Compose start-like action。路径变化或 read-write ancestor 冲突会让 deployment 保持 interrupted 或 needs-attention；任何 candidate 或 predecessor 都不能绕过失败的 guard 启动。
+启动、部署、重启和回滚的目标都要求 bind 目录存在。历史 release 的 bind 目录不可用时，回滚操作不可用。Worker 会在写入 pending 或拉取镜像前核验该 release。手动及轮询部署也必须核验 release，才能判定为 no-op。
+
+每次替换、补偿恢复与手工 rollback 都具有 stop-to-start bind guard。SoloDock 会先确认 exact predecessor 或 candidate writer 已退出，再 fresh 解析不可变 target release 的 bind source，检查 allowlist、symlink、device/inode 事实并盘点其他 live application，之后才执行下一次 Compose start-like action。无容器或容器已退出的应用即使缺少 bind 目录，也不会阻塞其他应用部署。其他未退出的容器若有缺失或不安全的 bind 目录，启动类操作会以 `BIND_INVENTORY_INCOMPLETE` 拒绝。路径变化或 read-write ancestor 冲突会让 deployment 保持 interrupted 或 needs-attention；任何 candidate 或 predecessor 都不能绕过失败的 guard 启动。
 
 首次部署没有旧 active 时，失败清理只针对已经 claim 并写入 `post_container_id` 的 exact candidate；remove 结果和最终 absence 必须确认。任何 unknown effect、ownership collision，或 marker 后不同 full ID 的 replacement 都保留 pending/现场并标记 `interrupted` 或 `needs_attention`。
 

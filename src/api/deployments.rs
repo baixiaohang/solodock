@@ -773,34 +773,18 @@ fn credential_in_use(state: &AppState, m3: &M3Services, id: Uuid) -> Result<bool
         return Err("CREDENTIAL_REFERENCE_SCAN_FAILED");
     }
     for app in report.valid_apps {
-        let releases = m3.store.app_directory(app.app_id).join("releases");
-        for release_id in canonical_release_ids(&releases)? {
-            match m3.store.load_v2_release(app.app_id, release_id) {
-                Ok(release) if release.credential_ref == Some(id) => return Ok(true),
-                Ok(_) => {}
-                Err(_) => return Err("CREDENTIAL_REFERENCE_SCAN_FAILED"),
-            }
+        let releases = m3
+            .store
+            .list_v2_releases_stored(app.app_id)
+            .map_err(|_| "CREDENTIAL_REFERENCE_SCAN_FAILED")?;
+        if releases
+            .iter()
+            .any(|release| release.credential_ref == Some(id))
+        {
+            return Ok(true);
         }
     }
     Ok(false)
-}
-
-fn canonical_release_ids(path: &std::path::Path) -> Result<Vec<Uuid>, &'static str> {
-    let entries = std::fs::read_dir(path).map_err(|_| "CREDENTIAL_REFERENCE_SCAN_FAILED")?;
-    let mut ids = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| "CREDENTIAL_REFERENCE_SCAN_FAILED")?;
-        let name = entry.file_name();
-        let text = name.to_str().ok_or("CREDENTIAL_REFERENCE_SCAN_FAILED")?;
-        let release_id = text
-            .parse::<Uuid>()
-            .map_err(|_| "CREDENTIAL_REFERENCE_SCAN_FAILED")?;
-        if text != release_id.to_string() {
-            return Err("CREDENTIAL_REFERENCE_SCAN_FAILED");
-        }
-        ids.push(release_id);
-    }
-    Ok(ids)
 }
 fn m3(state: &AppState, id: RequestId) -> Result<&Arc<M3Services>, ApiError> {
     state.m3.as_ref().ok_or_else(|| {
@@ -888,13 +872,33 @@ async fn interrupt_credential(
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_release_ids;
+    use std::os::unix::fs::DirBuilderExt;
+
+    use crate::app_store::AppStore;
+    use uuid::Uuid;
 
     #[test]
     fn credential_release_inventory_fails_closed_on_read_and_entry_errors() {
         let root = tempfile::tempdir().unwrap();
-        assert!(canonical_release_ids(&root.path().join("missing")).is_err());
-        std::fs::write(root.path().join("not-a-release"), b"unexpected").unwrap();
-        assert!(canonical_release_ids(root.path()).is_err());
+        let store = AppStore::initialize_verified(root.path().join("apps"), vec![1; 32]).unwrap();
+        let app_id = Uuid::new_v4();
+        store
+            .create_app(
+                app_id,
+                "example",
+                Uuid::new_v4(),
+                None,
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        let releases = store.app_directory(app_id).join("releases");
+        std::fs::remove_dir(&releases).unwrap();
+        assert!(store.list_v2_releases_stored(app_id).is_err());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&releases)
+            .unwrap();
+        std::fs::write(releases.join("not-a-release"), b"unexpected").unwrap();
+        assert!(store.list_v2_releases_stored(app_id).is_err());
     }
 }

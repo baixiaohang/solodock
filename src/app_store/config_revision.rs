@@ -49,7 +49,59 @@ impl LoadedRevision {
         hmac_key: &[u8],
         allowed_bind_roots: &[PathBuf],
     ) -> Result<NormalizedDraft, DomainError> {
-        let mut normalized = crate::domain::validation::normalize_existing_draft(
+        self.normalize_verified_with_bind_policy(
+            display_name,
+            discovery_image_ref,
+            credential_ref,
+            auto_deploy_enabled,
+            poll_interval_seconds,
+            hmac_key,
+            allowed_bind_roots,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn normalize_verified_stored(
+        &self,
+        display_name: String,
+        discovery_image_ref: String,
+        credential_ref: Option<Uuid>,
+        auto_deploy_enabled: bool,
+        poll_interval_seconds: u32,
+        hmac_key: &[u8],
+        allowed_bind_roots: &[PathBuf],
+    ) -> Result<NormalizedDraft, DomainError> {
+        self.normalize_verified_with_bind_policy(
+            display_name,
+            discovery_image_ref,
+            credential_ref,
+            auto_deploy_enabled,
+            poll_interval_seconds,
+            hmac_key,
+            allowed_bind_roots,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalize_verified_with_bind_policy(
+        &self,
+        display_name: String,
+        discovery_image_ref: String,
+        credential_ref: Option<Uuid>,
+        auto_deploy_enabled: bool,
+        poll_interval_seconds: u32,
+        hmac_key: &[u8],
+        allowed_bind_roots: &[PathBuf],
+        stored: bool,
+    ) -> Result<NormalizedDraft, DomainError> {
+        let normalize = if stored {
+            crate::domain::validation::normalize_stored_draft
+        } else {
+            crate::domain::validation::normalize_existing_draft
+        };
+        let mut normalized = normalize(
             self.input(
                 display_name,
                 discovery_image_ref,

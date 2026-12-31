@@ -138,7 +138,13 @@ pub fn normalize_draft_with_issues(
     hmac_key: &[u8],
     allowed_bind_roots: &[PathBuf],
 ) -> Result<NormalizedDraft, DraftValidationError> {
-    normalize_draft_with_options(input, existing, hmac_key, allowed_bind_roots, true)
+    normalize_draft_with_options(
+        input,
+        existing,
+        hmac_key,
+        allowed_bind_roots,
+        DraftBindValidation::New,
+    )
 }
 
 pub(crate) fn normalize_existing_draft(
@@ -147,8 +153,36 @@ pub(crate) fn normalize_existing_draft(
     hmac_key: &[u8],
     allowed_bind_roots: &[PathBuf],
 ) -> Result<NormalizedDraft, DomainError> {
-    normalize_draft_with_options(input, existing, hmac_key, allowed_bind_roots, false)
-        .map_err(|error| error.error)
+    normalize_draft_with_options(
+        input,
+        existing,
+        hmac_key,
+        allowed_bind_roots,
+        DraftBindValidation::Existing,
+    )
+    .map_err(|error| error.error)
+}
+
+pub(crate) fn normalize_stored_draft(
+    input: DraftInput,
+    existing: &ExistingSecrets,
+    hmac_key: &[u8],
+    allowed_bind_roots: &[PathBuf],
+) -> Result<NormalizedDraft, DomainError> {
+    normalize_draft_with_options(
+        input,
+        existing,
+        hmac_key,
+        allowed_bind_roots,
+        DraftBindValidation::Stored,
+    )
+    .map_err(|error| error.error)
+}
+
+enum DraftBindValidation {
+    New,
+    Existing,
+    Stored,
 }
 
 fn normalize_draft_with_options(
@@ -156,7 +190,7 @@ fn normalize_draft_with_options(
     existing: &ExistingSecrets,
     hmac_key: &[u8],
     allowed_bind_roots: &[PathBuf],
-    enforce_bind_plan: bool,
+    bind_validation: DraftBindValidation,
 ) -> Result<NormalizedDraft, DraftValidationError> {
     if let Some(profile) = &input.security_profile
         && (profile.is_empty()
@@ -248,7 +282,15 @@ fn normalize_draft_with_options(
     let mut volumes = input.volumes;
     validate_volumes(&volumes)?;
     let mut binds = input.binds;
-    validate_binds_detailed_with_options(&binds, allowed_bind_roots, enforce_bind_plan)?;
+    match bind_validation {
+        DraftBindValidation::New => {
+            validate_binds_detailed(&binds, allowed_bind_roots)?;
+        }
+        DraftBindValidation::Existing => {
+            validate_bind_rows(&binds, allowed_bind_roots, validate_bind_source)?;
+        }
+        DraftBindValidation::Stored => validate_stored_binds(&binds, allowed_bind_roots)?,
+    }
     validate_mount_target_conflicts(&files, &file_request_indexes, &volumes, &binds)?;
     volumes.sort_by_key(volume_sort_key);
     binds.sort_by(|left, right| left.target_path.cmp(&right.target_path));
@@ -1056,21 +1098,55 @@ pub(crate) fn validate_existing_binds(
     binds: &[BindMountInput],
     allowed_roots: &[PathBuf],
 ) -> Result<Vec<BindIdentity>, DomainError> {
-    validate_binds_detailed_with_options(binds, allowed_roots, false).map_err(|error| error.error)
+    validate_bind_rows(binds, allowed_roots, validate_bind_source).map_err(|error| error.error)
 }
 
 fn validate_binds_detailed(
     binds: &[BindMountInput],
     allowed_roots: &[PathBuf],
 ) -> Result<Vec<BindIdentity>, DraftValidationError> {
-    validate_binds_detailed_with_options(binds, allowed_roots, true)
+    let identities = validate_bind_rows(binds, allowed_roots, validate_bind_source)?;
+    let planned = identities
+        .iter()
+        .zip(binds)
+        .map(|(identity, bind)| BindSafetySource {
+            path: identity.path.clone(),
+            readonly: bind.readonly,
+        })
+        .collect::<Vec<_>>();
+    validate_bind_plan(&planned, &[]).map_err(|error| {
+        DraftValidationError::at(
+            error,
+            "binds",
+            "BIND_SOURCE_ANCESTOR_CONFLICT",
+            "A read-write bind source must not be an ancestor of another bind source",
+        )
+    })?;
+    Ok(identities)
 }
 
-fn validate_binds_detailed_with_options(
+fn validate_stored_binds(
     binds: &[BindMountInput],
     allowed_roots: &[PathBuf],
-    enforce_bind_plan: bool,
-) -> Result<Vec<BindIdentity>, DraftValidationError> {
+) -> Result<(), DraftValidationError> {
+    validate_bind_rows(binds, allowed_roots, |source, roots| {
+        validate_bind_source_syntax(source, roots).map(|_| ())
+    })?;
+    validate_mount_target_conflicts(&[], &[], &[], binds)
+}
+
+pub(crate) fn probe_existing_binds(
+    binds: &[BindMountInput],
+    allowed_roots: &[PathBuf],
+) -> Result<Vec<BindSourceProbe>, DomainError> {
+    validate_bind_rows(binds, allowed_roots, probe_bind_source).map_err(|error| error.error)
+}
+
+fn validate_bind_rows<T>(
+    binds: &[BindMountInput],
+    allowed_roots: &[PathBuf],
+    validate_source: impl Fn(&Path, &[PathBuf]) -> Result<T, DomainError>,
+) -> Result<Vec<T>, DraftValidationError> {
     if binds.len() > 16 {
         return Err(DraftValidationError::at(
             DomainError::ConfigQuotaExceeded,
@@ -1107,7 +1183,7 @@ fn validate_binds_detailed_with_options(
             ));
         }
         result.push(
-            validate_bind_source(Path::new(&bind.source), allowed_roots).map_err(|error| {
+            validate_source(Path::new(&bind.source), allowed_roots).map_err(|error| {
                 let (code, message) = match error {
                     DomainError::BindDisabled => (
                         "BIND_DISABLED",
@@ -1130,24 +1206,6 @@ fn validate_binds_detailed_with_options(
             })?,
         );
     }
-    if enforce_bind_plan {
-        let planned = result
-            .iter()
-            .zip(binds)
-            .map(|(identity, bind)| BindSafetySource {
-                identity: identity.clone(),
-                readonly: bind.readonly,
-            })
-            .collect::<Vec<_>>();
-        validate_bind_plan(&planned, &[]).map_err(|error| {
-            DraftValidationError::at(
-                error,
-                "binds",
-                "BIND_SOURCE_ANCESTOR_CONFLICT",
-                "A read-write bind source must not be an ancestor of another bind source",
-            )
-        })?;
-    }
     Ok(result)
 }
 
@@ -1162,7 +1220,7 @@ pub struct BindIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindSafetySource {
-    pub identity: BindIdentity,
+    pub path: PathBuf,
     pub readonly: bool,
 }
 
@@ -1187,24 +1245,38 @@ pub fn validate_bind_plan(
 }
 
 fn bind_sources_conflict(left: &BindSafetySource, right: &BindSafetySource) -> bool {
-    (!left.readonly
-        && left.identity.path != right.identity.path
-        && right.identity.path.starts_with(&left.identity.path))
-        || (!right.readonly
-            && left.identity.path != right.identity.path
-            && left.identity.path.starts_with(&right.identity.path))
+    (!left.readonly && left.path != right.path && right.path.starts_with(&left.path))
+        || (!right.readonly && left.path != right.path && left.path.starts_with(&right.path))
 }
 
-pub fn validate_bind_source(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BindSourceProbe {
+    Present(BindIdentity),
+    Missing(PathBuf),
+}
+
+impl BindSourceProbe {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Present(identity) => &identity.path,
+            Self::Missing(path) => path,
+        }
+    }
+}
+
+fn validate_bind_source_syntax<'a>(
     source: &Path,
-    allowed_roots: &[PathBuf],
-) -> Result<BindIdentity, DomainError> {
+    allowed_roots: &'a [PathBuf],
+) -> Result<&'a Path, DomainError> {
     if !source.is_absolute()
         || source
             .components()
             .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
     {
         return Err(DomainError::BindOutsideAllowedRoot);
+    }
+    if source.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(DomainError::ConfigInvalid);
     }
     const SENSITIVE: [&str; 8] = [
         "/",
@@ -1222,22 +1294,58 @@ pub fn validate_bind_source(
     }) {
         return Err(DomainError::BindOutsideAllowedRoot);
     }
-    let root = allowed_roots
+    allowed_roots
         .iter()
         .find(|root| source != root.as_path() && source.starts_with(root))
-        .ok_or(DomainError::BindOutsideAllowedRoot)?;
+        .map(PathBuf::as_path)
+        .ok_or(DomainError::BindOutsideAllowedRoot)
+}
+
+pub fn validate_bind_source(
+    source: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<BindIdentity, DomainError> {
+    match probe_bind_source(source, allowed_roots)? {
+        BindSourceProbe::Present(identity) => Ok(identity),
+        BindSourceProbe::Missing(_) => Err(DomainError::ConfigInvalid),
+    }
+}
+
+fn probe_bind_source(
+    source: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<BindSourceProbe, DomainError> {
+    let root = validate_bind_source_syntax(source, allowed_roots)?;
     let mut current = PathBuf::from("/");
+    #[cfg(unix)]
+    let mut checked_source = None;
     for component in source.components().skip(1) {
         current.push(component.as_os_str());
-        let metadata = fs::symlink_metadata(&current).map_err(|_| DomainError::ConfigInvalid)?;
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BindSourceProbe::Missing(source.to_path_buf()));
+            }
+            Err(_) => return Err(DomainError::ConfigInvalid),
+        };
         if metadata.file_type().is_symlink() {
             return Err(DomainError::BindSymlink);
+        }
+        if !metadata.is_dir() {
+            return Err(DomainError::ConfigInvalid);
+        }
+        #[cfg(unix)]
+        {
+            checked_source = Some(metadata);
         }
     }
     let canonical = fs::canonicalize(source).map_err(|_| DomainError::ConfigInvalid)?;
     let canonical_root = fs::canonicalize(root).map_err(|_| DomainError::ConfigInvalid)?;
     if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
         return Err(DomainError::BindOutsideAllowedRoot);
+    }
+    if canonical != current {
+        return Err(DomainError::BindChanged);
     }
     let metadata = fs::metadata(&canonical).map_err(|_| DomainError::ConfigInvalid)?;
     if !metadata.is_dir() {
@@ -1246,14 +1354,18 @@ pub fn validate_bind_source(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(BindIdentity {
+        let checked_source = checked_source.ok_or(DomainError::ConfigInvalid)?;
+        if (metadata.dev(), metadata.ino()) != (checked_source.dev(), checked_source.ino()) {
+            return Err(DomainError::BindChanged);
+        }
+        Ok(BindSourceProbe::Present(BindIdentity {
             path: canonical,
             device: metadata.dev(),
             inode: metadata.ino(),
-        })
+        }))
     }
     #[cfg(not(unix))]
-    Ok(BindIdentity { path: canonical })
+    Ok(BindSourceProbe::Present(BindIdentity { path: canonical }))
 }
 
 pub fn revalidate_bind_identity(
@@ -1936,15 +2048,8 @@ mod tests {
 
     #[test]
     fn bind_plan_rejects_only_strict_read_write_ancestors() {
-        let identity = |path: &str| BindIdentity {
-            path: PathBuf::from(path),
-            #[cfg(unix)]
-            device: 1,
-            #[cfg(unix)]
-            inode: 1,
-        };
         let source = |path: &str, readonly: bool| BindSafetySource {
-            identity: identity(path),
+            path: PathBuf::from(path),
             readonly,
         };
 

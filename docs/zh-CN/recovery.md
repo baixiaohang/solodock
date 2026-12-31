@@ -26,6 +26,10 @@ binary、config 和 state 必须来自兼容的一组备份。SQLite migration �
 
 新 binary 被调用前发生错误时，installer transaction 会把先前的 binary、helper、unit 与 manifest 作为同一个 package generation 一起恢复并验收，只有通过后 updater 才能重启旧服务。package-only 与停服更新都通过 failure injection 覆盖每个 staged asset 和公开 link commit point；独立的 rollback-operation injection 还覆盖 binary commit marker、一个 helper 与 unit。回滚不完整时会返回可区分状态，保留 generation 与 transaction 现场，并保持服务停止和给出人工恢复指引；必须先确认四个公开入口、unit 与 manifest 同属一个已验证 generation，且 `systemctl daemon-reload` 成功，才能启动服务。新 binary 一旦被调用，SQLite forward-only migration 可能已经执行，因此明确禁止自动 binary rollback。保留 updater 输出、journal、离线 `solodock-before-<version>-<timestamp>.tar` 备份及 checksum、当前 generation、`INSTALL_MANIFEST` 和失败安装现场；先诊断兼容性与 health 再选择恢复方案，不要只手工重指向一个公开 symlink 或编辑 manifest。manifest 记录 stable Release SemVer 或 main 的 `main-<commit SHA prefix>` label，generation path 还绑定完整 package identity。
 
+## Bind 目录与恢复
+
+启动和运行期盘点验证已存储的 bind 策略及受管制品完整性。外部 bind 目录缺失时，应用及其 release 仍会显示在目录中，仍参与清理盘点和凭据保护。`validate-restore` 还要求被引用的 bind source 是允许根下可访问的目录，路径各级均须无符号链接。验证备份前应恢复所引用的目录。
+
 ## 故障分类
 
 - SQLite 丢失：filesystem 可重建 app/release 查询事实，但管理员、session、audit、deployment history 不会被伪造，需要重新 bootstrap。

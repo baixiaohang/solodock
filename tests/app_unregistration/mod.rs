@@ -5,7 +5,7 @@ use solodock::docker::image_cleanup::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
-struct EmptyImages(AtomicUsize);
+pub(super) struct EmptyImages(AtomicUsize);
 #[async_trait]
 impl ImageCleanup for EmptyImages {
     async fn all_containers(&self) -> Result<Vec<ContainerRecord>, DockerError> {

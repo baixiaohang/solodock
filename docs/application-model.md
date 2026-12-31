@@ -66,17 +66,17 @@ Published ports must explicitly use a loopback host IP and specify TCP or UDP. S
 
 ### Bind mounts
 
-SQLite global settings maintain the allowed bind roots. The default list is empty, so binds are disabled by default. During upgrade, TOML `allowed_bind_roots` is imported only once; the UI and SQLite are authoritative afterward. Removing a root still referenced by a draft, active, or pending revision returns a conflict. When binds are enabled:
+SQLite global settings maintain the allowed bind roots. The default list is empty, so binds are disabled by default. During upgrade, TOML `allowed_bind_roots` is imported only once; the UI and SQLite are authoritative afterward. Removing a root still referenced by a draft, active, pending, or physically retained historical release configuration returns `BIND_ROOT_IN_USE`. When binds are enabled:
 
 - a root must be an existing, absolute, symlink-free private path;
 - a source must be a strict descendant, never the root itself;
 - neither root nor source may overlap state, runtime, the Docker socket, sensitive system directories, or the daemon's actual data root;
-- validate, preview, and every Docker effect recheck the canonical path, symlinks, device/inode, and data root;
+- Compose preview and start-like actions recheck the canonical path, symlinks, device/inode, and Docker data root;
 - binds are read-only by default; each read-write bind must explicitly acknowledge in its own row that release rollback cannot revert it, and changing to read-only and back resets that acknowledgment;
 - a read-write source must not be a strict ancestor of any other bind source in the same configuration or in another running managed application; identical sources and sibling sources are not ancestor conflicts;
 - SoloDock never creates, `chown`s, `chmod`s, backs up, or deletes a source.
 
-Saving a draft performs an early ancestor check. Every start-like effect repeats the check against a fresh inventory of live managed applications. An application replacement or restart first stops its exact owned writer container, confirms that it exited, and then revalidates the target paths before starting anything. A cross-application conflict blocks only start, deploy, restart, rollback, or recovery of the conflicting application with `BIND_SOURCE_ANCESTOR_CONFLICT`; SoloDock never stops the other application automatically, and read, stop, and corrective edit operations remain available.
+Saving a draft and previewing Compose require the target bind directories to exist. The early ancestor check also includes the stored active and pending paths of other applications. A safely verified missing directory participates by its configured path. Every start-like effect repeats the check against a fresh inventory of other managed containers. Containers that are absent or exited are skipped after ownership checks. Each other container requires strict verification of the bind directories in its actual release. An application replacement or restart first stops its exact owned writer container, confirms that it exited, and then revalidates the target paths before starting anything. A cross-application conflict blocks only start, deploy, restart, rollback, or recovery of the conflicting application with `BIND_SOURCE_ANCESTOR_CONFLICT`; SoloDock never stops the other application automatically, and read, stop, and corrective edit operations remain available.
 
 ### Networks
 
@@ -112,7 +112,7 @@ Deletion is a two-phase protocol:
 1. Preview builds canonical facts from fresh filesystem data, active/pending/draft configurations, and exact Docker observations.
 2. DELETE submits the confirmation token, slug, and disposition and recomputes the facts hash before token consumption and before the filesystem tombstone.
 
-Preview merges files, volumes, binds, and networks from active, pending, and draft, distinguishing present resources from configured-only resources. Network facts include owned/external kind, owned bridge name, sorted aliases, and configuration scope; an external-only revision does not invent an owned default network. A configured or degraded webhook conservatively warns that its write-only secret is permanently deleted with the application tombstone.
+Preview merges files, volumes, binds, and networks from active, pending, and draft, distinguishing present resources from configured-only resources. Bind existence comes from a component-by-component directory check. A missing component is recorded as absent, while symlinks, invalid paths, access errors, and Docker data-root overlaps block deletion. Network facts include owned/external kind, owned bridge name, sorted aliases, and configuration scope; an external-only revision does not invent an owned default network. A configured or degraded webhook conservatively warns that its write-only secret is permanently deleted with the application tombstone.
 
 Deletion unregisters by default. Explicit removal still removes only the exact owned container bound to the token; all volumes, bind contents, and networks remain. A rollback-capable barrier coordinates deletion with stream producers, and new streams become permanently unavailable only after the filesystem tombstone commits.
 
