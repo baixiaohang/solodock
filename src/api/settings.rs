@@ -248,25 +248,38 @@ fn removed_root_references(
     }
     let mut apps = Vec::new();
     for app in report.valid_apps {
-        let revisions = [
-            app.draft_revision,
-            app.active_config_revision,
-            app.pending_config_revision,
-        ];
-        let referenced = revisions.into_iter().flatten().any(|revision| {
-            crate::app_store::config_revision::load_verified(
-                &services.store.app_directory(app.app_id),
+        let mut revisions = std::collections::BTreeSet::from_iter(
+            services
+                .store
+                .list_v2_releases_stored(app.app_id)
+                .map_err(|_| ())?
+                .into_iter()
+                .map(|release| release.config_revision),
+        );
+        revisions.extend(
+            [
+                app.draft_revision,
+                app.active_config_revision,
+                app.pending_config_revision,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        let app_directory = services.store.app_directory(app.app_id);
+        let integrity_key = services.store.integrity_key().map_err(|_| ())?;
+        let mut referenced = false;
+        for revision in revisions {
+            let loaded = crate::app_store::config_revision::load_verified(
+                &app_directory,
                 revision,
-                services.store.integrity_key().unwrap_or(&[]),
+                integrity_key,
             )
-            .map(|loaded| {
-                loaded.metadata.binds.iter().any(|bind| {
-                    let source = std::path::Path::new(&bind.source);
-                    removed.iter().any(|root| source.starts_with(root))
-                })
-            })
-            .unwrap_or(true)
-        });
+            .map_err(|_| ())?;
+            referenced |= loaded.metadata.binds.iter().any(|bind| {
+                let source = std::path::Path::new(&bind.source);
+                removed.iter().any(|root| source.starts_with(root))
+            });
+        }
         if referenced {
             apps.push(app.slug);
         }

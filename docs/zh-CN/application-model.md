@@ -66,17 +66,17 @@ draft 保存一个带 tag 的 discovery image reference。tag 只用于 Registry
 
 ### Bind mount
 
-允许 bind 的根目录由 SQLite 全局设置维护，默认空，即默认禁用 bind。升级时 TOML `allowed_bind_roots` 只做一次 bootstrap import；此后 UI/SQLite 是唯一事实源。删除仍被 draft、active 或 pending revision 引用的 root 会返回冲突。启用后：
+允许 bind 的根目录由 SQLite 全局设置维护，默认空，即默认禁用 bind。升级时 TOML `allowed_bind_roots` 只做一次 bootstrap import；此后 UI/SQLite 是唯一事实源。删除仍被 draft、active、pending 或磁盘上保留的历史 release 配置引用的 root 会返回 `BIND_ROOT_IN_USE`。启用后：
 
 - root 必须是既有、绝对、无 symlink 的私有安全路径；
 - source 必须是 root 的严格子目录，不能直接挂载整个 root；
 - root/source 不能与 state、runtime、Docker socket、敏感系统目录或 daemon 实际 data-root 重叠；
-- validate、preview 和每次 Docker effect 前都会重新检查 canonical path、symlink、device/inode 和 data-root；
+- Compose 预览和启动类操作会重新检查 canonical path、symlink、device/inode 和 Docker 数据根；
 - 默认只读；每一条 read-write bind 都必须在对应行显式确认“不能随 release 回滚”，改回只读或重新切为读写会重置该确认；
 - read-write source 不得成为同一配置或其他正在运行的受管应用中任一 bind source 的严格祖先；相同 source 与兄弟 source 不属于祖先冲突；
 - SoloDock 不创建、`chown`、`chmod`、备份或删除 source。
 
-保存 draft 时会执行早期祖先检查。每个 start-like effect 都会基于其他受管应用的 fresh live inventory 重复检查。应用替换或 restart 会先停止其 exact owned writer container、确认已退出，再重新验证目标路径，之后才允许启动。跨应用冲突只以 `BIND_SOURCE_ANCESTOR_CONFLICT` 阻止冲突应用的 start、deploy、restart、rollback 或 recovery；SoloDock 不会自动停止另一应用，read、stop 与用于修复配置的 edit 仍保持可用。
+保存 draft 和预览 Compose 都要求目标 bind 目录存在。早期的祖先检查也覆盖其他应用已存储的 active 和 pending 路径。确认缺失的目录仍以配置路径参与比较。每次启动类操作都会重新盘点其他受管容器。在核验归属后，跳过无容器或已退出的应用。其余容器必须严格验证实际运行 release 的 bind 目录。应用替换或 restart 会先停止其 exact owned writer container、确认已退出，再重新验证目标路径，之后才允许启动。跨应用冲突只以 `BIND_SOURCE_ANCESTOR_CONFLICT` 阻止冲突应用的 start、deploy、restart、rollback 或 recovery；SoloDock 不会自动停止另一应用，read、stop 与用于修复配置的 edit 仍保持可用。
 
 ### Network
 
@@ -112,7 +112,7 @@ start、stop、restart 和 remove 只作用于通过 project/service/app/release
 1. preview 从 fresh filesystem、active/pending/draft config 和精确 Docker observation 生成 canonical facts；
 2. DELETE 提交 confirmation token、slug 和 disposition，并在 token consume 与 tombstone 前重算 facts hash。
 
-preview 合并 active、pending 与 draft 中的文件、volume、bind、network，并区分实际存在与仅配置。Network fact 带 owned/external kind、owned bridge name、排序后的 aliases 和配置 scope；external-only revision 不虚构 owned default network。已配置或 degraded webhook 会保守提示其 write-only secret 随 app tombstone 永久删除。
+preview 合并 active、pending 与 draft 中的文件、volume、bind、network，并区分实际存在与仅配置。Bind 目录逐级检查，确认路径分量缺失时记为不存在。符号链接、无效路径、访问错误及与 Docker 数据根重叠都会阻止删除。Network fact 带 owned/external kind、owned bridge name、排序后的 aliases 和配置 scope；external-only revision 不虚构 owned default network。已配置或 degraded webhook 会保守提示其 write-only secret 随 app tombstone 永久删除。
 
 默认 deletion 只 unregister。显式 remove 也只移除 token 绑定的精确 owned container；所有 volume、bind 内容和 network 继续保留。删除与 stream producer 之间使用可回滚 barrier，只有 filesystem tombstone commit 后才永久阻止该 app 的新流。
 

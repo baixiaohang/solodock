@@ -469,10 +469,18 @@ impl PollCoordinator {
                     .ok()
                     .flatten();
                 if let (Some(active_id), Some(previous)) = (active, previous.as_ref()) {
-                    let release = m3
-                        .store
-                        .load_v2_release(metadata.id, active_id)
-                        .map_err(|_| ())?;
+                    let Ok(release) = m3.store.load_v2_release(fresh.id, active_id) else {
+                        return self
+                            .record_error(
+                                &fresh,
+                                &generation,
+                                PollOutcome::BlockedAttention,
+                                "attention",
+                                "ACTIVE_RELEASE_INVALID",
+                                0,
+                            )
+                            .await;
+                    };
                     if pending.is_none()
                         && actual.as_ref().map(|value| value.0) == Some(active_id)
                         && previous.last_manifest_digest.as_deref()
@@ -567,10 +575,18 @@ impl PollCoordinator {
             }
         };
         if let Some(active_id) = active {
-            let release = m3
-                .store
-                .load_v2_release(metadata.id, active_id)
-                .map_err(|_| ())?;
+            let Ok(release) = m3.store.load_v2_release(fresh.id, active_id) else {
+                return self
+                    .record_error(
+                        &fresh,
+                        &generation,
+                        PollOutcome::BlockedAttention,
+                        "attention",
+                        "ACTIVE_RELEASE_INVALID",
+                        0,
+                    )
+                    .await;
+            };
             if release.manifest_digest == resolved.manifest_digest {
                 if pending.is_some() || actual.as_ref().map(|value| value.0) != Some(active_id) {
                     return self
@@ -629,10 +645,18 @@ impl PollCoordinator {
                 .await;
         }
         if let Some(pending_id) = pending {
-            let pending_release = m3
-                .store
-                .load_v2_release(metadata.id, pending_id)
-                .map_err(|_| ())?;
+            let Ok(pending_release) = m3.store.load_v2_release(fresh.id, pending_id) else {
+                return self
+                    .record_error(
+                        &fresh,
+                        &generation,
+                        PollOutcome::BlockedAttention,
+                        "attention",
+                        "PENDING_RELEASE_INVALID",
+                        0,
+                    )
+                    .await;
+            };
             let actual_release = actual.as_ref().map(|value| value.0);
             if pending_release.manifest_digest != resolved.manifest_digest
                 || (actual_release != Some(pending_id) && actual_release != active)

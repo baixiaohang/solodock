@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -38,8 +38,10 @@ use crate::{
         ownership::validate_identity,
     },
     domain::{
-        DesiredState, DraftInput, DraftValidationError, ExistingSecrets, NormalizedDraft,
-        ValidationIssue, normalize_draft_with_issues, validate_slug,
+        BindIdentity, BindSafetySource, BindSourceProbe, ConfigMetadata, DesiredState, DraftInput,
+        DraftValidationError, ExistingSecrets, NormalizedDraft, ValidationIssue,
+        normalize_draft_with_issues, probe_existing_binds, validate_bind_plan, validate_binds,
+        validate_existing_binds, validate_slug,
     },
     error::{ApiError, RequestId},
     mutation::{
@@ -421,7 +423,9 @@ pub async fn update_draft(
         }
     };
     validate_registry_credential(&state, &draft, request_id)?;
-    if let Err(error) = validate_bind_plan_against_stored_apps(services, app_id, &draft.metadata) {
+    if let Err(error) =
+        validate_bind_plan_against_stored_apps(&state, services, app_id, &draft.metadata).await
+    {
         return finish_draft_validation_error(services, &route, raw_key, error, request_id).await;
     }
     let metadata = match services.store.update_draft(
@@ -540,7 +544,8 @@ pub async fn validate(
     )
     .map_err(|error| ApiError::draft_validation(error, request_id))?;
     validate_registry_credential(&state, &draft, request_id)?;
-    validate_bind_plan_against_stored_apps(services, app_id, &draft.metadata)
+    validate_bind_plan_against_stored_apps(&state, services, app_id, &draft.metadata)
+        .await
         .map_err(|error| ApiError::draft_validation(error, request_id))?;
     let bind_identities = validate_runtime_paths(&state, services, &draft.metadata)
         .await
@@ -1144,20 +1149,18 @@ fn load_verified_active(
     services: &M3Services,
     app_id: Uuid,
 ) -> Result<VerifiedActive, &'static str> {
-    load_verified_active_with_bind_guard(services, app_id, true)
+    let mut active = load_verified_active_stored(services, app_id)?;
+    active.bind_identities = validate_binds(
+        &active.loaded.metadata.binds,
+        &services.store.allowed_bind_roots(),
+    )
+    .map_err(|error| error.public_code())?;
+    Ok(active)
 }
 
-fn load_verified_active_for_stop(
+fn load_verified_active_stored(
     services: &M3Services,
     app_id: Uuid,
-) -> Result<VerifiedActive, &'static str> {
-    load_verified_active_with_bind_guard(services, app_id, false)
-}
-
-fn load_verified_active_with_bind_guard(
-    services: &M3Services,
-    app_id: Uuid,
-    enforce_bind_guard: bool,
 ) -> Result<VerifiedActive, &'static str> {
     let report = services
         .store
@@ -1178,16 +1181,8 @@ fn load_verified_active_with_bind_guard(
         .ok_or("ACTIVE_RELEASE_CONFIG_UNKNOWN")?;
     let loaded =
         load_config(services, app_id, revision).map_err(|_| "ACTIVE_RELEASE_CONFIG_UNKNOWN")?;
-    if enforce_bind_guard {
-        verify_active_compose(services, &app, release_id, &loaded)
-            .map_err(|_| "ACTIVE_COMPOSE_INVALID")?;
-    }
-    let bind_identities = if enforce_bind_guard {
-        crate::domain::validate_binds(&loaded.metadata.binds, &services.store.allowed_bind_roots())
-            .map_err(|error| error.public_code())?
-    } else {
-        Vec::new()
-    };
+    verify_active_compose_stored(services, &app, release_id, &loaded)
+        .map_err(|_| "ACTIVE_COMPOSE_INVALID")?;
     let compose_file = services
         .store
         .app_directory(app_id)
@@ -1199,21 +1194,13 @@ fn load_verified_active_with_bind_guard(
         release_id,
         loaded,
         compose_file,
-        bind_identities,
+        bind_identities: Vec::new(),
     })
 }
 
 fn load_verified_pending_for_stop(
     services: &M3Services,
     app_id: Uuid,
-) -> Result<VerifiedActive, &'static str> {
-    load_verified_pending_with_bind_guard(services, app_id, false)
-}
-
-fn load_verified_pending_with_bind_guard(
-    services: &M3Services,
-    app_id: Uuid,
-    enforce_bind_guard: bool,
 ) -> Result<VerifiedActive, &'static str> {
     let report = services
         .store
@@ -1229,30 +1216,24 @@ fn load_verified_pending_with_bind_guard(
         return Err("APP_UNCONFIGURED");
     }
     if app.active_release_id.is_some() {
-        return load_verified_active_with_bind_guard(services, app_id, enforce_bind_guard);
+        return load_verified_active_stored(services, app_id);
     }
     let release_id = app.pending_release_id.ok_or("APP_DEPLOY_REQUIRED")?;
     let release = services
         .store
-        .load_v2_release(app_id, release_id)
+        .load_v2_release_stored(app_id, release_id)
         .map_err(|_| "PENDING_RELEASE_INVALID")?;
     if app.pending_config_revision != Some(release.config_revision) {
         return Err("PENDING_RELEASE_INVALID");
     }
     let loaded = load_config(services, app_id, release.config_revision)
         .map_err(|_| "PENDING_RELEASE_CONFIG_UNKNOWN")?;
-    let bind_identities = if enforce_bind_guard {
-        crate::domain::validate_binds(&loaded.metadata.binds, &services.store.allowed_bind_roots())
-            .map_err(|error| error.public_code())?
-    } else {
-        Vec::new()
-    };
     Ok(VerifiedActive {
         app,
         release_id,
         loaded,
         compose_file: services.store.release_compose_path(app_id, release_id),
-        bind_identities,
+        bind_identities: Vec::new(),
     })
 }
 
@@ -1329,23 +1310,37 @@ pub(crate) async fn validate_runtime_paths(
 }
 
 fn bind_safety_sources(
-    metadata: &crate::domain::ConfigMetadata,
-    allowed_roots: &[PathBuf],
-    enforce_internal_plan: bool,
-) -> Result<Vec<crate::domain::BindSafetySource>, crate::domain::DomainError> {
-    let identities = if enforce_internal_plan {
-        crate::domain::validate_binds(&metadata.binds, allowed_roots)?
-    } else {
-        crate::domain::validation::validate_existing_binds(&metadata.binds, allowed_roots)?
-    };
-    Ok(identities
-        .into_iter()
+    metadata: &ConfigMetadata,
+    paths: impl Iterator<Item = PathBuf>,
+) -> Vec<BindSafetySource> {
+    paths
         .zip(&metadata.binds)
-        .map(|(identity, bind)| crate::domain::BindSafetySource {
-            identity,
+        .map(|(path, bind)| BindSafetySource {
+            path,
             readonly: bind.readonly,
         })
-        .collect())
+        .collect()
+}
+
+fn warn_bind_inventory(
+    target_app_id: Uuid,
+    reason: &'static str,
+    offending_app_id: Option<Uuid>,
+    issues: &[crate::app_store::recovery::RecoveryIssue],
+) -> &'static str {
+    let issue_codes = issues
+        .iter()
+        .take(5)
+        .map(|issue| issue.code)
+        .collect::<Vec<_>>();
+    tracing::warn!(
+        %target_app_id,
+        reason,
+        ?offending_app_id,
+        ?issue_codes,
+        "Bind inventory could not be verified"
+    );
+    "BIND_INVENTORY_INCOMPLETE"
 }
 
 fn bind_inventory_draft_error() -> DraftValidationError {
@@ -1372,63 +1367,96 @@ fn bind_draft_error(error: crate::domain::DomainError) -> DraftValidationError {
     }
 }
 
-fn validate_bind_plan_against_stored_apps(
+async fn validate_bind_plan_against_stored_apps(
+    state: &AppState,
     services: &M3Services,
     target_app_id: Uuid,
-    target: &crate::domain::ConfigMetadata,
+    target: &ConfigMetadata,
 ) -> Result<(), DraftValidationError> {
     let allowed_roots = services.store.allowed_bind_roots();
-    let target_sources =
-        bind_safety_sources(target, &allowed_roots, true).map_err(bind_draft_error)?;
-    let mut existing = Vec::new();
+    let identities = validate_binds(&target.binds, &allowed_roots).map_err(bind_draft_error)?;
+    let docker = state.observer.supervisor.current().await;
+    let docker_root = docker.docker_root_directory.as_deref();
+    validate_docker_root_overlap(
+        &allowed_roots,
+        identities.iter().map(|identity| identity.path.as_path()),
+        docker_root,
+    )
+    .map_err(bind_draft_error)?;
+    let target_sources = bind_safety_sources(target, identities.into_iter().map(|id| id.path));
+    let fail = |reason, offending_app_id, issues: &[crate::app_store::recovery::RecoveryIssue]| {
+        warn_bind_inventory(target_app_id, reason, offending_app_id, issues);
+        bind_inventory_draft_error()
+    };
     let report = services
         .store
         .scan_read_only()
-        .map_err(|_| bind_inventory_draft_error())?;
+        .map_err(|_| fail("stored_scan_failed", None, &[]))?;
     if !report.issues.is_empty() {
-        return Err(bind_inventory_draft_error());
+        return Err(fail(
+            "stored_scan_issues",
+            report.issues[0].app_id,
+            &report.issues,
+        ));
     }
+    let mut existing = Vec::new();
     for recovered in report
         .valid_apps
         .iter()
         .filter(|app| app.app_id != target_app_id)
     {
-        let mut revisions = [
-            recovered.active_config_revision,
-            recovered.pending_config_revision,
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-        revisions.sort_unstable();
-        revisions.dedup();
+        let offending = Some(recovered.app_id);
+        let revisions = std::collections::BTreeSet::from_iter(
+            [
+                recovered.active_config_revision,
+                recovered.pending_config_revision,
+            ]
+            .into_iter()
+            .flatten(),
+        );
         for revision in revisions {
             let loaded = load_config(services, recovered.app_id, revision)
-                .map_err(|_| bind_inventory_draft_error())?;
-            existing.extend(
-                bind_safety_sources(&loaded.metadata, &allowed_roots, false)
-                    .map_err(|_| bind_inventory_draft_error())?,
-            );
+                .map_err(|_| fail("stored_config_invalid", offending, &[]))?;
+            let probes = probe_existing_binds(&loaded.metadata.binds, &allowed_roots)
+                .map_err(|_| fail("stored_bind_probe_failed", offending, &[]))?;
+            validate_docker_root_overlap(
+                &allowed_roots,
+                probes.iter().map(BindSourceProbe::path),
+                docker_root,
+            )
+            .map_err(|_| fail("stored_docker_root_overlap", offending, &[]))?;
+            existing.extend(bind_safety_sources(
+                &loaded.metadata,
+                probes.iter().map(|probe| probe.path().to_path_buf()),
+            ));
         }
     }
-    crate::domain::validate_bind_plan(&target_sources, &existing).map_err(bind_draft_error)
+    validate_bind_plan(&target_sources, &existing).map_err(bind_draft_error)
 }
 
 pub(crate) async fn validate_bind_plan_against_live_apps(
     state: &AppState,
     services: &M3Services,
     target_app_id: Uuid,
-    target: &crate::domain::ConfigMetadata,
+    target: &ConfigMetadata,
 ) -> Result<(), &'static str> {
     let allowed_roots = services.store.allowed_bind_roots();
-    let target_sources =
-        bind_safety_sources(target, &allowed_roots, true).map_err(|error| error.public_code())?;
+    let identities =
+        validate_binds(&target.binds, &allowed_roots).map_err(|error| error.public_code())?;
+    let target_sources = bind_safety_sources(target, identities.into_iter().map(|id| id.path));
+    let fail = |reason, offending_app_id, issues: &[crate::app_store::recovery::RecoveryIssue]| {
+        warn_bind_inventory(target_app_id, reason, offending_app_id, issues)
+    };
     let report = services
         .store
         .scan_read_only()
-        .map_err(|_| "BIND_INVENTORY_INCOMPLETE")?;
+        .map_err(|_| fail("live_scan_failed", None, &[]))?;
     if !report.issues.is_empty() {
-        return Err("BIND_INVENTORY_INCOMPLETE");
+        return Err(fail(
+            "live_scan_issues",
+            report.issues[0].app_id,
+            &report.issues,
+        ));
     }
     let mut existing = Vec::new();
     for recovered in report
@@ -1437,9 +1465,10 @@ pub(crate) async fn validate_bind_plan_against_live_apps(
         .filter(|app| app.app_id != target_app_id)
     {
         let app = AppCatalogEntry::from(recovered);
+        let offending = Some(recovered.app_id);
         let Some(container) = mutation_container_policy(state, &app, true)
             .await
-            .map_err(|_| "BIND_INVENTORY_INCOMPLETE")?
+            .map_err(|_| fail("live_container_unverified", offending, &[]))?
         else {
             continue;
         };
@@ -1448,7 +1477,7 @@ pub(crate) async fn validate_bind_plan_against_live_apps(
         }
         let release_id =
             crate::docker::ownership::validate_syntactic_identity(&container.labels, &app)
-                .ok_or("BIND_INVENTORY_INCOMPLETE")?
+                .ok_or_else(|| fail("live_container_identity_invalid", offending, &[]))?
                 .release_id;
         let revision = if recovered.active_release_id == Some(release_id) {
             recovered.active_config_revision
@@ -1457,37 +1486,72 @@ pub(crate) async fn validate_bind_plan_against_live_apps(
         } else {
             None
         }
-        .ok_or("BIND_INVENTORY_INCOMPLETE")?;
+        .ok_or_else(|| fail("live_config_reference_missing", offending, &[]))?;
         let loaded = load_config(services, recovered.app_id, revision)
-            .map_err(|_| "BIND_INVENTORY_INCOMPLETE")?;
-        existing.extend(
-            bind_safety_sources(&loaded.metadata, &allowed_roots, false)
-                .map_err(|_| "BIND_INVENTORY_INCOMPLETE")?,
-        );
+            .map_err(|_| fail("live_config_invalid", offending, &[]))?;
+        let identities = validate_existing_binds(&loaded.metadata.binds, &allowed_roots)
+            .map_err(|_| fail("live_bind_invalid", offending, &[]))?;
+        existing.extend(bind_safety_sources(
+            &loaded.metadata,
+            identities.into_iter().map(|id| id.path),
+        ));
     }
-    crate::domain::validate_bind_plan(&target_sources, &existing)
-        .map_err(|error| error.public_code())
+    validate_bind_plan(&target_sources, &existing).map_err(|error| error.public_code())
 }
 
 pub(crate) fn validate_runtime_paths_for_docker_root(
     services: &M3Services,
-    metadata: &crate::domain::ConfigMetadata,
+    metadata: &ConfigMetadata,
     docker_root: Option<&str>,
-) -> Result<Vec<crate::domain::BindIdentity>, &'static str> {
+) -> Result<Vec<BindIdentity>, &'static str> {
     let allowed_bind_roots = services.store.allowed_bind_roots();
-    let identities = crate::domain::validate_binds(&metadata.binds, &allowed_bind_roots)
+    let identities = validate_binds(&metadata.binds, &allowed_bind_roots)
         .map_err(|error| error.public_code())?;
-    if let Some(root) = docker_root.map(PathBuf::from)
-        && (allowed_bind_roots
-            .iter()
-            .any(|allowed| paths_overlap(allowed, &root))
-            || identities
-                .iter()
-                .any(|identity| paths_overlap(&identity.path, &root)))
-    {
-        return Err("BIND_ROOT_SENSITIVE");
-    }
+    validate_docker_root_overlap(
+        &allowed_bind_roots,
+        identities.iter().map(|identity| identity.path.as_path()),
+        docker_root,
+    )
+    .map_err(|error| error.public_code())?;
     Ok(identities)
+}
+
+fn probe_runtime_paths(
+    services: &M3Services,
+    metadata: &ConfigMetadata,
+    docker_root: Option<&str>,
+) -> Result<Vec<BindSourceProbe>, &'static str> {
+    let allowed_bind_roots = services.store.allowed_bind_roots();
+    let probes = probe_existing_binds(&metadata.binds, &allowed_bind_roots)
+        .map_err(|error| error.public_code())?;
+    validate_docker_root_overlap(
+        &allowed_bind_roots,
+        probes.iter().map(BindSourceProbe::path),
+        docker_root,
+    )
+    .map_err(|error| error.public_code())?;
+    let sources = bind_safety_sources(
+        metadata,
+        probes.iter().map(|probe| probe.path().to_path_buf()),
+    );
+    validate_bind_plan(&sources, &[]).map_err(|error| error.public_code())?;
+    Ok(probes)
+}
+
+fn validate_docker_root_overlap<'a>(
+    allowed_roots: &[PathBuf],
+    mut sources: impl Iterator<Item = &'a FsPath>,
+    docker_root: Option<&str>,
+) -> Result<(), crate::domain::DomainError> {
+    if let Some(root) = docker_root.map(FsPath::new)
+        && (allowed_roots
+            .iter()
+            .any(|allowed| paths_overlap(allowed, root))
+            || sources.any(|source| paths_overlap(source, root)))
+    {
+        return Err(crate::domain::DomainError::BindRootSensitive);
+    }
+    Ok(())
 }
 
 fn paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
@@ -1537,7 +1601,7 @@ async fn lifecycle(
         }
     };
     let verified = match if matches!(action, LifecycleAction::Stop) {
-        load_verified_active_for_stop(services, app_id)
+        load_verified_active_stored(services, app_id)
     } else {
         load_verified_active(services, app_id)
     } {
@@ -1846,7 +1910,7 @@ async fn lifecycle(
             if app.active_release_id.is_none() && matches!(action, LifecycleAction::Stop) {
                 load_verified_pending_for_stop(services, app_id)
             } else if matches!(action, LifecycleAction::Stop) {
-                load_verified_active_for_stop(services, app_id)
+                load_verified_active_stored(services, app_id)
             } else {
                 load_verified_active(services, app_id)
             };
@@ -2765,7 +2829,7 @@ pub async fn delete_app(
     }
     let retained = preview_facts.retained.clone();
     if payload.remove_container && !current_ids.is_empty() && !removal_already_applied {
-        let active = match load_verified_active(services, app_id) {
+        let active = match load_verified_active_stored(services, app_id) {
             Ok(value) => value,
             Err(code) => {
                 return finish_error(
@@ -2779,6 +2843,20 @@ pub async fn delete_app(
                 .await;
             }
         };
+        if let Err(code) =
+            recheck_deletion_bind_facts(&state, services, &active.loaded.metadata, &retained.binds)
+                .await
+        {
+            return finish_error(
+                services,
+                &route,
+                raw_key,
+                code,
+                mutation_status(code),
+                request_id,
+            )
+            .await;
+        }
         let operation_deadline = tokio::time::Instant::now()
             + Duration::from_secs(
                 (u64::from(active.loaded.metadata.stop_grace_period_seconds) + 30).max(60),
@@ -2842,13 +2920,18 @@ pub async fn delete_app(
         {
             return interrupt_internal(services, &route, raw_key, request_id).await;
         }
-        let final_active = match load_verified_active(services, app_id) {
+        let final_active = match load_verified_active_stored(services, app_id) {
             Ok(value) if value.release_id == active.release_id => value,
             _ => return interrupt_internal(services, &route, raw_key, request_id).await,
         };
-        if validate_runtime_paths(&state, services, &final_active.loaded.metadata)
-            .await
-            .is_err()
+        if recheck_deletion_bind_facts(
+            &state,
+            services,
+            &final_active.loaded.metadata,
+            &retained.binds,
+        )
+        .await
+        .is_err()
         {
             return interrupt_internal(services, &route, raw_key, request_id).await;
         }
@@ -2862,24 +2945,6 @@ pub async fn delete_app(
             != Some(final_container.id.as_str())
         {
             return interrupt_internal(services, &route, raw_key, request_id).await;
-        }
-        for identity in &final_active.bind_identities {
-            if crate::domain::revalidate_bind_identity(
-                identity,
-                &services.store.allowed_bind_roots(),
-            )
-            .is_err()
-            {
-                return finish_error(
-                    services,
-                    &route,
-                    raw_key,
-                    "BIND_CHANGED",
-                    StatusCode::CONFLICT,
-                    request_id,
-                )
-                .await;
-            }
         }
         let compose_timeout =
             match operation_deadline.checked_duration_since(tokio::time::Instant::now()) {
@@ -2963,10 +3028,13 @@ pub async fn delete_app(
     // Resource inventory is asynchronous. Enumerate the complete Compose
     // project one final time after it, then perform no more Docker I/O before
     // the synchronous filesystem tombstone.
-    let final_observed = match mutation_container(&state, &final_snapshot.app).await {
-        Ok(container) => container,
-        Err(_) => return interrupt_internal(services, &route, raw_key, request_id).await,
-    };
+    let final_observed =
+        match mutation_container_policy(&state, &final_snapshot.app, !payload.remove_container)
+            .await
+        {
+            Ok(container) => container,
+            Err(_) => return interrupt_internal(services, &route, raw_key, request_id).await,
+        };
     let final_observed_ids = final_observed
         .map(|container| vec![container.id])
         .unwrap_or_default();
@@ -3025,7 +3093,7 @@ async fn load_delete_effect_marker(
     }
 }
 
-fn verify_active_compose(
+fn verify_active_compose_stored(
     services: &M3Services,
     app: &crate::docker::AppCatalogEntry,
     release_id: Uuid,
@@ -3039,10 +3107,10 @@ fn verify_active_compose(
     }
     let release = services
         .store
-        .load_v2_release(app.id, release_id)
+        .load_v2_release_stored(app.id, release_id)
         .map_err(|_| ())?;
     let draft = loaded
-        .normalize_verified(
+        .normalize_verified_stored(
             app.display_name.clone(),
             release.source_image_ref.clone(),
             release.credential_ref,
@@ -3093,6 +3161,11 @@ fn compose_unready_code(status: ComposeStatus) -> Option<&'static str> {
     }
 }
 
+struct DeletionConfig {
+    loaded: config_revision::LoadedRevision,
+    binds: Vec<BindSourceProbe>,
+}
+
 async fn canonical_deletion_snapshot(
     state: &AppState,
     services: &M3Services,
@@ -3109,12 +3182,17 @@ async fn canonical_deletion_snapshot(
         .find(|candidate| candidate.app_id == app_id)
         .ok_or("APP_NOT_FOUND")?;
     let app = AppCatalogEntry::from(recovered);
+    let docker = state.observer.supervisor.current().await;
+    let docker_root = docker.docker_root_directory.as_deref();
+    let probe_config = |loaded: config_revision::LoadedRevision| {
+        let binds = probe_runtime_paths(services, &loaded.metadata, docker_root)?;
+        Ok::<_, &'static str>(DeletionConfig { loaded, binds })
+    };
     let draft = match app.draft_revision {
         Some(revision) => {
             let loaded =
                 load_config(services, app_id, revision).map_err(|_| "CONFIG_REVISION_INVALID")?;
-            validate_runtime_paths(state, services, &loaded.metadata).await?;
-            Some(loaded)
+            Some(probe_config(loaded)?)
         }
         None => None,
     };
@@ -3123,10 +3201,9 @@ async fn canonical_deletion_snapshot(
         (Some(release_id), Some(revision)) => {
             let loaded = load_config(services, app_id, revision)
                 .map_err(|_| "ACTIVE_RELEASE_CONFIG_UNKNOWN")?;
-            verify_active_compose(services, &app, release_id, &loaded)
+            verify_active_compose_stored(services, &app, release_id, &loaded)
                 .map_err(|_| "ACTIVE_COMPOSE_INVALID")?;
-            validate_runtime_paths(state, services, &loaded.metadata).await?;
-            Some(loaded)
+            Some(probe_config(loaded)?)
         }
         (None, None) => None,
         _ => return Err("ACTIVE_RELEASE_CONFIG_UNKNOWN"),
@@ -3135,20 +3212,19 @@ async fn canonical_deletion_snapshot(
         (Some(release_id), Some(revision)) => {
             let release = services
                 .store
-                .load_v2_release(app_id, release_id)
+                .load_v2_release_stored(app_id, release_id)
                 .map_err(|_| "PENDING_RELEASE_INVALID")?;
             if release.config_revision != revision {
                 return Err("PENDING_RELEASE_INVALID");
             }
             let loaded = load_config(services, app_id, revision)
                 .map_err(|_| "PENDING_RELEASE_CONFIG_UNKNOWN")?;
-            validate_runtime_paths(state, services, &loaded.metadata).await?;
-            Some(loaded)
+            Some(probe_config(loaded)?)
         }
         (None, None) => None,
         _ => return Err("PENDING_RELEASE_INVALID"),
     };
-    let container = mutation_container_policy(state, &app, true).await?;
+    let container = mutation_container_policy(state, &app, !remove_container).await?;
     let container_ids = container
         .as_ref()
         .map(|container| vec![container.id.clone()])
@@ -3156,9 +3232,9 @@ async fn canonical_deletion_snapshot(
     let retained = retained_resources(
         state,
         app.resource_identity(),
-        active.as_ref().map(|loaded| &loaded.metadata),
-        pending.as_ref().map(|loaded| &loaded.metadata),
-        draft.as_ref().map(|loaded| &loaded.metadata),
+        active.as_ref(),
+        pending.as_ref(),
+        draft.as_ref(),
         if remove_container {
             &[]
         } else {
@@ -3167,9 +3243,9 @@ async fn canonical_deletion_snapshot(
     )
     .await?;
     let managed_files = managed_file_inventory(
-        active.as_ref().map(|loaded| &loaded.metadata),
-        pending.as_ref().map(|loaded| &loaded.metadata),
-        draft.as_ref().map(|loaded| &loaded.metadata),
+        active.as_ref().map(|config| &config.loaded.metadata),
+        pending.as_ref().map(|config| &config.loaded.metadata),
+        draft.as_ref().map(|config| &config.loaded.metadata),
     );
     Ok(DeletionSnapshot {
         facts: DeletionFacts {
@@ -3197,6 +3273,26 @@ async fn canonical_deletion_snapshot(
         app,
         container,
     })
+}
+
+async fn recheck_deletion_bind_facts(
+    state: &AppState,
+    services: &M3Services,
+    metadata: &ConfigMetadata,
+    expected: &[RetainedBind],
+) -> Result<(), &'static str> {
+    let docker = state.observer.supervisor.current().await;
+    let probes = probe_runtime_paths(services, metadata, docker.docker_root_directory.as_deref())?;
+    for (bind, probe) in metadata.binds.iter().zip(probes) {
+        let exists = matches!(probe, BindSourceProbe::Present(_));
+        if !expected
+            .iter()
+            .any(|fact| fact.source == bind.source && fact.exists == exists)
+        {
+            return Err("DELETION_PREVIEW_STALE");
+        }
+    }
+    Ok(())
 }
 
 fn deletion_error(code: &'static str, request_id: RequestId) -> ApiError {
@@ -3274,9 +3370,9 @@ fn managed_file_inventory(
 async fn retained_resources(
     state: &AppState,
     identity: crate::domain::AppResourceIdentity<'_>,
-    active: Option<&crate::domain::ConfigMetadata>,
-    pending: Option<&crate::domain::ConfigMetadata>,
-    draft: Option<&crate::domain::ConfigMetadata>,
+    active: Option<&DeletionConfig>,
+    pending: Option<&DeletionConfig>,
+    draft: Option<&DeletionConfig>,
     containers: &[String],
 ) -> Result<RetainedResources, &'static str> {
     tokio::time::timeout(
@@ -3290,9 +3386,9 @@ async fn retained_resources(
 async fn retained_resources_inner(
     state: &AppState,
     identity: crate::domain::AppResourceIdentity<'_>,
-    active: Option<&crate::domain::ConfigMetadata>,
-    pending: Option<&crate::domain::ConfigMetadata>,
-    draft: Option<&crate::domain::ConfigMetadata>,
+    active: Option<&DeletionConfig>,
+    pending: Option<&DeletionConfig>,
+    draft: Option<&DeletionConfig>,
     containers: &[String],
 ) -> Result<RetainedResources, &'static str> {
     type ScopePresence = (bool, bool, bool);
@@ -3300,13 +3396,14 @@ async fn retained_resources_inner(
     let mut owned: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
     let mut external: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
     let mut networks: BTreeMap<NetworkFactKey, ScopePresence> = BTreeMap::new();
-    let mut binds: BTreeMap<String, (bool, bool, bool, bool)> = BTreeMap::new();
-    for (metadata, is_active) in active
+    let mut binds: BTreeMap<String, (ScopePresence, bool, bool)> = BTreeMap::new();
+    for (config, is_active) in active
         .into_iter()
-        .map(|metadata| (metadata, 0_u8))
-        .chain(pending.into_iter().map(|metadata| (metadata, 1_u8)))
-        .chain(draft.into_iter().map(|metadata| (metadata, 2_u8)))
+        .map(|config| (config, 0_u8))
+        .chain(pending.into_iter().map(|config| (config, 1_u8)))
+        .chain(draft.into_iter().map(|config| (config, 2_u8)))
     {
+        let metadata = &config.loaded.metadata;
         for volume in &metadata.volumes {
             let entry = match volume {
                 crate::domain::VolumeInput::Owned { logical_name, .. } => owned
@@ -3363,16 +3460,22 @@ async fn retained_resources_inner(
                 }
             }
         }
-        for bind in &metadata.binds {
-            let entry = binds
-                .entry(bind.source.clone())
-                .or_insert((false, false, false, true));
-            match is_active {
-                0 => entry.0 = true,
-                1 => entry.1 = true,
-                _ => entry.2 = true,
+        for (bind, probe) in metadata.binds.iter().zip(&config.binds) {
+            let exists = matches!(probe, BindSourceProbe::Present(_));
+            let (scope, readonly, previous_exists) = binds.entry(bind.source.clone()).or_insert((
+                ScopePresence::default(),
+                true,
+                exists,
+            ));
+            if *previous_exists != exists {
+                return Err("BIND_CHANGED");
             }
-            entry.3 &= bind.readonly;
+            match is_active {
+                0 => scope.0 = true,
+                1 => scope.1 = true,
+                _ => scope.2 = true,
+            }
+            *readonly &= bind.readonly;
         }
     }
 
@@ -3432,10 +3535,8 @@ async fn retained_resources_inner(
         binds: binds
             .into_iter()
             .map(
-                |(source, (active, pending, draft, readonly))| RetainedBind {
-                    exists: std::fs::symlink_metadata(&source)
-                        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-                        .unwrap_or(false),
+                |(source, ((active, pending, draft), readonly, exists))| RetainedBind {
+                    exists,
                     source,
                     readonly,
                     configured_in: configured_scope(active, pending, draft),

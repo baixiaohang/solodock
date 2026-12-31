@@ -137,7 +137,7 @@ pub fn scan_read_only_relocated(
         apps_directory,
         integrity_key,
         allowed_bind_roots,
-        ScanMode::ReadOnly,
+        ScanMode::Restore,
         Some(canonical_apps_directory),
     )
 }
@@ -146,6 +146,7 @@ pub fn scan_read_only_relocated(
 pub(crate) enum ScanMode {
     StartupCleanup,
     ReadOnly,
+    Restore,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -556,7 +557,13 @@ fn scan_app(
             match load_revision(path, revision, integrity_key) {
                 Ok(loaded) if loaded.metadata.config_sha256 == expected_hash => {
                     if let Some(key) = integrity_key {
-                        match loaded.normalize_verified(
+                        let normalize = if mode == ScanMode::Restore {
+                            super::config_revision::LoadedRevision::normalize_verified
+                        } else {
+                            super::config_revision::LoadedRevision::normalize_verified_stored
+                        };
+                        match normalize(
+                            &loaded,
                             header.display_name.clone(),
                             image_ref.to_owned(),
                             header.credential_ref,
@@ -716,16 +723,12 @@ fn scan_app(
             expected_compose_hash,
             integrity_key,
             allowed_bind_roots,
+            mode,
         )? {
             Ok(()) => {}
             Err(code) => return Ok(Err(code)),
         }
     }
-    let mut referenced: HashSet<Uuid> = release_revisions.keys().copied().collect();
-    if let Some(revision) = header.draft_revision {
-        referenced.insert(revision);
-    }
-    let _ = (mode, referenced);
     Ok(Ok(RecoveredApp {
         app_id: header.id,
         project_name: header.resource_names().project_name,
@@ -766,6 +769,7 @@ fn validate_active_compose(
     expected_compose_sha256: &str,
     integrity_key: Option<&[u8]>,
     allowed_bind_roots: &[PathBuf],
+    mode: ScanMode,
 ) -> Result<Result<(), &'static str>, StoreError> {
     if validate_runnable_image(image_ref).is_err() {
         return Ok(Err("ACTIVE_RELEASE_IMAGE_INVALID"));
@@ -783,7 +787,13 @@ fn validate_active_compose(
         }
         Err(error) => return Err(error),
     };
-    let draft = match loaded.normalize_verified(
+    let normalize = if mode == ScanMode::Restore {
+        super::config_revision::LoadedRevision::normalize_verified
+    } else {
+        super::config_revision::LoadedRevision::normalize_verified_stored
+    };
+    let draft = match normalize(
+        &loaded,
         app.display_name.clone(),
         app.discovery_image_ref
             .clone()
@@ -886,6 +896,7 @@ fn collect_release_revisions(
             release_id,
             integrity_key,
             allowed_bind_roots,
+            mode,
         )? {
             Ok(()) => {}
             Err(code) => return Ok(Err(code)),
@@ -902,7 +913,6 @@ fn collect_release_revisions(
             _ => return Ok(Err("RELEASE_HEADER_INVALID")),
         }
     }
-    let _ = mode;
     Ok(Ok(references))
 }
 
@@ -913,6 +923,7 @@ fn validate_v2_release(
     release_id: Uuid,
     integrity_key: Option<&[u8]>,
     allowed_bind_roots: &[PathBuf],
+    mode: ScanMode,
 ) -> Result<Result<(), &'static str>, StoreError> {
     let Some(key) = integrity_key else {
         return Ok(Err("RELEASE_INTEGRITY_UNVERIFIED"));
@@ -952,7 +963,13 @@ fn validate_v2_release(
         Err(code) => return Ok(Err(code)),
     };
     let identity = app.resource_identity();
-    let draft = match loaded.normalize_verified(
+    let normalize = if mode == ScanMode::Restore {
+        super::config_revision::LoadedRevision::normalize_verified
+    } else {
+        super::config_revision::LoadedRevision::normalize_verified_stored
+    };
+    let draft = match normalize(
+        &loaded,
         app.display_name.clone(),
         release.source_image_ref.clone(),
         release.credential_ref,

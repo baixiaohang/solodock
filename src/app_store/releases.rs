@@ -165,36 +165,59 @@ impl AppStore {
     }
 
     pub fn load_v2_release(&self, app_id: Uuid, release_id: Uuid) -> Result<ReleaseV2, StoreError> {
-        self.load_v2_release_at(app_id, release_id, &self.app_directory(app_id))
+        self.load_v2_release_at(app_id, release_id, &self.app_directory(app_id), false)
+    }
+
+    pub(crate) fn load_v2_release_stored(
+        &self,
+        app_id: Uuid,
+        release_id: Uuid,
+    ) -> Result<ReleaseV2, StoreError> {
+        self.load_v2_release_at(app_id, release_id, &self.app_directory(app_id), true)
+    }
+
+    pub(crate) fn list_v2_releases_stored(
+        &self,
+        app_id: Uuid,
+    ) -> Result<Vec<ReleaseV2>, StoreError> {
+        self.list_v2_releases_stored_at(app_id, &self.app_directory(app_id))
+    }
+
+    fn list_v2_releases_stored_at(
+        &self,
+        app_id: Uuid,
+        app_directory: &Path,
+    ) -> Result<Vec<ReleaseV2>, StoreError> {
+        let directory = app_directory.join("releases");
+        check_private_tree(app_directory, &directory, true)?;
+        fs::read_dir(directory)?
+            .map(|entry| {
+                let name = entry?.file_name();
+                let text = name.to_str().ok_or(StoreError::ContentInvalid)?;
+                let id = text
+                    .parse::<Uuid>()
+                    .map_err(|_| StoreError::ContentInvalid)?;
+                if id.to_string() != text {
+                    return Err(StoreError::ContentInvalid);
+                }
+                self.load_v2_release_at(app_id, id, app_directory, true)
+            })
+            .collect()
     }
 
     pub(crate) fn tombstone_releases(&self) -> Result<Vec<ReleaseV2>, StoreError> {
         let mut result = Vec::new();
         for (app_id, operation) in self.tombstones()? {
             let app_directory = self.tombstone_path(app_id, operation);
-            let mut release_ids = std::collections::HashSet::new();
-            for entry in fs::read_dir(app_directory.join("releases"))? {
-                let entry = entry?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| StoreError::ContentInvalid)?;
-                let id = name
-                    .parse::<Uuid>()
-                    .map_err(|_| StoreError::ContentInvalid)?;
-                if id.to_string() != name {
-                    return Err(StoreError::ContentInvalid);
-                }
-                result.push(self.load_v2_release_at(app_id, id, &app_directory)?);
-                release_ids.insert(id);
-            }
+            let releases = self.list_v2_releases_stored_at(app_id, &app_directory)?;
             for name in ["active", "pending"] {
                 if Self::read_release_link_at(&app_directory, name)?
-                    .is_some_and(|id| !release_ids.contains(&id))
+                    .is_some_and(|id| !releases.iter().any(|release| release.id == id))
                 {
                     return Err(StoreError::ContentInvalid);
                 }
             }
+            result.extend(releases);
         }
         Ok(result)
     }
@@ -203,7 +226,8 @@ impl AppStore {
         &self,
         app_id: Uuid,
         release_id: Uuid,
-        app_directory: &std::path::Path,
+        app_directory: &Path,
+        stored: bool,
     ) -> Result<ReleaseV2, StoreError> {
         let app = super::read_metadata(app_directory)?;
         let directory = app_directory.join("releases").join(release_id.to_string());
@@ -235,17 +259,22 @@ impl AppStore {
             return Err(StoreError::ContentInvalid);
         }
         let allowed_bind_roots = self.allowed_bind_roots();
-        let draft = loaded
-            .normalize_verified(
-                app.display_name.clone(),
-                release.source_image_ref.clone(),
-                release.credential_ref,
-                app.auto_deploy_enabled,
-                app.poll_interval_seconds,
-                self.integrity_key()?,
-                &allowed_bind_roots,
-            )
-            .map_err(|_| StoreError::ContentInvalid)?;
+        let normalize = if stored {
+            config_revision::LoadedRevision::normalize_verified_stored
+        } else {
+            config_revision::LoadedRevision::normalize_verified
+        };
+        let draft = normalize(
+            &loaded,
+            app.display_name.clone(),
+            release.source_image_ref.clone(),
+            release.credential_ref,
+            app.auto_deploy_enabled,
+            app.poll_interval_seconds,
+            self.integrity_key()?,
+            &allowed_bind_roots,
+        )
+        .map_err(|_| StoreError::ContentInvalid)?;
         if release.stop_grace_period_seconds != loaded.metadata.stop_grace_period_seconds {
             return Err(StoreError::ContentInvalid);
         }

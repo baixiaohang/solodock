@@ -591,6 +591,27 @@ async fn offline_backup_and_restore_preserve_verified_active_and_pending_links()
         identity_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    fs::remove_dir(&bind_source).unwrap();
+    let rejected = fixture.path().join("missing-bind-restore");
+    let failed = Command::new(manifest.join("packaging/solodock-restore"))
+        .current_dir(manifest)
+        .env("PATH", &path)
+        .arg("--archive")
+        .arg(&archive)
+        .arg("--checksum")
+        .arg(format!("{}.sha256", archive.display()))
+        .arg("--output")
+        .arg(&rejected)
+        .args(["--validator", env!("CARGO_BIN_EXE_solodock")])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("restored application state is degraded")
+    );
+    assert!(!rejected.exists());
+    fs::create_dir(&bind_source).unwrap();
+
     let restore = Command::new(manifest.join("packaging/solodock-restore"))
         .current_dir(manifest)
         .env("PATH", path)

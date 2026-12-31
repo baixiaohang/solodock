@@ -1,4 +1,5 @@
 mod app_unregistration;
+mod bind_inventory;
 mod image_cleanup;
 mod support;
 

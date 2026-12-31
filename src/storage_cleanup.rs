@@ -215,7 +215,7 @@ async fn build_plan_inner(
                 .into_string()
                 .map_err(|_| CleanupError::InventoryIncomplete)?;
             let release_id = parse_canonical_uuid(&name)?;
-            let release = store.load_v2_release(app.app_id, release_id)?;
+            let release = store.load_v2_release_stored(app.app_id, release_id)?;
             releases.push(ValidRelease {
                 app_id: app.app_id,
                 release,
