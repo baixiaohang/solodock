@@ -1,6 +1,5 @@
-use std::{path::PathBuf, str::FromStr};
+use std::path::PathBuf;
 
-use chrono_tz::Tz;
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -118,14 +117,19 @@ impl SettingsStore {
     }
 }
 
-pub fn validate_timezone(value: &str) -> Result<Tz, SettingsError> {
-    Tz::from_str(value).map_err(|_| SettingsError::TimezoneInvalid)
+// IANA reserves Factory as a placeholder for an unconfigured local time zone.
+const FACTORY_TIMEZONE: &str = "Factory";
+
+pub fn validate_timezone(value: &str) -> Result<(), SettingsError> {
+    jiff_tzdb::get(value)
+        .filter(|(name, _)| *name == value && *name != FACTORY_TIMEZONE)
+        .map(|_| ())
+        .ok_or(SettingsError::TimezoneInvalid)
 }
 
 pub fn supported_timezones() -> Vec<&'static str> {
-    let mut values = chrono_tz::TZ_VARIANTS
-        .iter()
-        .map(|timezone| timezone.name())
+    let mut values = jiff_tzdb::available()
+        .filter(|timezone| *timezone != FACTORY_TIMEZONE)
         .collect::<Vec<_>>();
     values.sort_unstable_by(|left, right| match (*left == "UTC", *right == "UTC") {
         (true, false) => std::cmp::Ordering::Less,
@@ -212,9 +216,16 @@ mod tests {
     #[test]
     fn rejects_arbitrary_timezones_and_lists_utc_first() {
         assert!(validate_timezone("Asia/Shanghai").is_ok());
+        assert!(validate_timezone("US/Eastern").is_ok());
+        assert!(validate_timezone("asia/shanghai").is_err());
+        assert!(validate_timezone("Factory").is_err());
         assert!(validate_timezone("Mars/Olympus").is_err());
         let supported = supported_timezones();
         assert_eq!(supported.first(), Some(&"UTC"));
         assert!(supported.contains(&"America/New_York"));
+        assert!(supported.contains(&"US/Eastern"));
+        assert!(!supported.contains(&"Factory"));
+        assert!(supported[1..].is_sorted());
+        assert!(supported.iter().all(|name| validate_timezone(name).is_ok()));
     }
 }
